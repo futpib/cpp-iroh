@@ -266,6 +266,11 @@ async fn main() {
             .ca_tls_config(iroh_relay::tls::CaTlsConfig::custom_roots([cert.into()]))
             .relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([relay])));
     }
+    if env::var_os("IROH_TEST_DUAL").is_some() {
+        builder = builder
+            .bind_addr("[::1]:0".parse::<SocketAddr>().unwrap())
+            .unwrap();
+    }
     let ep = builder
         .bind_addr(addr)
         .unwrap()
@@ -278,7 +283,15 @@ async fn main() {
         .into_iter()
         .find(|a| a.ip() == addr.ip())
         .unwrap();
-    let address = EndpointAddr::new(ep.id());
+    let mut address = EndpointAddr::new(ep.id());
+    if env::var_os("IROH_TEST_DUAL").is_some() {
+        let v6 = ep
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv6() && a.ip().is_loopback())
+            .unwrap();
+        address = address.with_ip_addr(v6);
+    }
     let ticket = EndpointTicket::new(if let Some(url) = url {
         tokio::time::timeout(Duration::from_secs(8), ep.online())
             .await

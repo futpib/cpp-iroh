@@ -9,30 +9,29 @@ namespace iroh::detail {
 // Only clients initiate paths. Servers advertise candidates and answer probes.
 struct Traversal {
     static constexpr uint8_t limit = 32;
-    void init(picoquic_cnx_t* c, int fd, const NetAddr& bind);
+    void init(picoquic_cnx_t* c, Bindings& sockets);
     int receive(uint64_t kind, const uint8_t* data, size_t size);
-    void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from);
+    void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from, UdpPort* port);
     uint64_t drive(const std::vector<Address>& local, uint64_t now, bool relay_online);
     bool has_direct() const;
     void prefer_direct(uint64_t now, bool relay_online);
-    int open(const Address& peer);
+    int open(const Address& peer, UdpPort* source = nullptr);
 
     struct Candidate {
         Address address;
         uint64_t seq = 0;
         std::vector<uint64_t> challenges;
         uint64_t next = 0;
-        bool answered = false;
+        UdpPort* answered = nullptr;
         bool opened = false;
     };
 
     bool valid(const Address& address) const;
     void send_address(uint64_t type, uint64_t number, const Address& address);
-    void send_probe(uint64_t path, const Address& target, uint8_t kind, uint64_t nonce);
+    void send_probe(uint64_t path, const Address& target, uint8_t kind, uint64_t nonce, UdpPort* source = nullptr);
     void update_local(const std::vector<Address>& local);
     picoquic_cnx_t* conn_ = nullptr;
-    int fd_ = -1;
-    NetAddr bind_;
+    Bindings* sockets_ = nullptr;
     uint64_t next_seq_ = 0;
     uint64_t round_ = 0;
     uint64_t next_round_ = 0;

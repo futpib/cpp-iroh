@@ -29,19 +29,31 @@ static void check_transfer(iroh::Connection& c) {
     throw iroh::Error("missing expected path traffic");
 }
 
-static void migrate(iroh::Connection& c) {
+static std::optional<iroh::Address> migrate(iroh::Connection& c, iroh::Endpoint& ep, const char* ticket) {
     auto port = std::getenv("IROH_TEST_PATH");
-    if (!port) return;
+    bool dual = std::getenv("IROH_TEST_DUAL");
+    bool rebind = std::getenv("IROH_TEST_REBIND");
+    if (!port && !dual && !rebind) return std::nullopt;
     check(c.multipath());
     auto paths = c.paths();
-    check(paths.size() == 1);
-    iroh::Address target{"127.0.0.1", uint16_t(std::stoi(port))};
-    c.open_path(target);
-    for (int i = 0; i < 200; ++i) {
+    check(paths.size() == 1 && paths.front().local == ep.local_addr());
+    auto target = paths.front().remote;
+    auto local = paths.front().local;
+    if (port) target.port = uint16_t(std::stoi(port));
+    if (dual) {
+        check(target.ip == "127.0.0.1");
+        auto peer = iroh::EndpointAddr::parse(ticket);
+        check(peer.addresses.size() == 2 && peer.addresses.back().ip == "::1");
+        target = peer.addresses.back();
+        local = ep.bind_addr({"::1", 0});
+    }
+    if (rebind) local = ep.bind_addr({"127.0.0.1", 0});
+    c.open_path(target, local);
+    for (int i = 0; i < 300; ++i) {
         for (auto& p : c.paths()) {
-            if (p.remote == target) {
+            if (p.remote == target && p.local == local) {
                 c.abandon_path(paths.front().id);
-                return;
+                return local;
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -131,6 +143,10 @@ int main(int argc, char** argv) {
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         iroh::Endpoint ep({argv[3], 0});
+        if (serve && std::getenv("IROH_TEST_DUAL")) {
+            auto bound = ep.bind_addr({"::1", 0});
+            check(ep.bound_sockets().size() == 2 && ep.bound_sockets().back() == bound);
+        }
         ep.set_timeout(std::getenv("IROH_TEST_LOSS") ? 12000 : 8000);
         bool upgrade = std::getenv("IROH_TEST_UPGRADE");
         if (auto url = std::getenv("IROH_TEST_RELAY")) {
@@ -209,7 +225,7 @@ int main(int argc, char** argv) {
             for (unsigned i = 0; i < 1048576; ++i) data += char(i);
             auto bi = c.open_bi();
             bi.write_all(std::string_view(data).substr(0, 1024));
-            migrate(c);
+            auto local = migrate(c, ep, argv[4]);
             bi.write_all(std::string_view(data).substr(1024));
             bi.finish();
             check(bi.read_to_end(data.size()) == data);
@@ -220,6 +236,12 @@ int main(int argc, char** argv) {
             c.send_datagram("datagram");
             check(c.read_datagram() == "datagram");
             check_transfer(c);
+            if (local) {
+                auto paths = c.paths();
+                check(paths.size() == 1 && paths[0].local == *local && paths[0].id != 0);
+                check(paths[0].bytes_received >= data.size() && paths[0].bytes_sent >= data.size() - 1024);
+                std::cerr << "Migrated to " << local->ip << ":" << local->port << '\n';
+            }
             c.close();
         }
     } catch (const std::exception& e) {

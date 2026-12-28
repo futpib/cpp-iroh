@@ -55,6 +55,7 @@ struct Path {
     uint64_t rtt_us;
     uint64_t bytes_sent;
     uint64_t bytes_received;
+    Address local{};
     bool is_relay() const { return !relay.empty(); }
 };
 
@@ -103,7 +104,7 @@ public:
     bool multipath() const;
     std::vector<Path> paths() const;
     void wait_direct();
-    void open_path(const Address& remote);
+    void open_path(const Address& remote, std::optional<Address> local = std::nullopt);
     void abandon_path(uint64_t id);
     Stream open_bi();
     Stream open_uni();
@@ -137,6 +138,8 @@ public:
     explicit Endpoint(Address bind, std::optional<Seed> seed = std::nullopt);
     EndpointId id() const;
     Address local_addr() const;
+    Address bind_addr(Address address);
+    std::vector<Address> bound_sockets() const;
     EndpointAddr addr() const;
     void set_timeout(uint32_t milliseconds);
     // Select a specific HTTPS home relay for both accepting and dialing.

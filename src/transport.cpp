@@ -150,10 +150,10 @@ struct State {
 struct Socket {
     Identity identity;
     Tickets tickets;
-    NetAddr local;
+    Bindings sockets;
+    UdpPort* receiving = nullptr;
     NetAddr relay_local{{"fd69:726f:6800::", 1}};
-    Address address;
-    Fd udp, wake_read, wake_write;
+    Fd wake_read, wake_write;
     std::mutex mutex;
     std::condition_variable changed;
     std::thread worker;
@@ -175,13 +175,8 @@ struct Socket {
     std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
 
     Socket(Address addr, std::optional<Seed>& seed)
-        : identity(seed), local(addr), address(std::move(addr)), engine(create_quic(event, this), picoquic_free) {
-        udp.value = socket(local.storage.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-        if (udp.value < 0) io_error("socket");
-        if (bind(udp.value, local.ptr(), local.len) || getsockname(udp.value, local.ptr(), &local.len))
-            io_error("bind");
-        address = NetAddr::decode(local.ptr());
-        if (address.ip != "0.0.0.0" && address.ip != "::") candidates.push_back(address);
+        : identity(seed), engine(create_quic(event, this), picoquic_free) {
+        add_bind(addr);
         int pipe[2];
         if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK)) io_error("pipe");
         wake_read.value = pipe[0];
@@ -204,6 +199,17 @@ struct Socket {
         tp.initial_max_path_id = 4;
         picoquic_set_default_tp(q, &tp);
         worker = std::thread([this] { run(); });
+    }
+
+    Address add_bind(const Address& addr) {
+        auto port = std::make_unique<UdpPort>(addr);
+        if (!port->wildcard() && std::find(candidates.begin(), candidates.end(), port->bound) == candidates.end()) {
+            if (candidates.size() >= Traversal::limit) throw Error("too many local addresses");
+            candidates.push_back(port->bound);
+        }
+        auto bound = port->bound;
+        sockets.ports.push_back(std::move(port));
+        return bound;
     }
 
     ~Socket() {
@@ -250,7 +256,7 @@ struct Socket {
             s->client = picoquic_is_client(c);
             s->auth.identity = &identity;
             s->auth.tickets = &tickets;
-            s->traversal.init(c, udp.value, local);
+            s->traversal.init(c, sockets);
             if (!s->client) {
                 s->auth.expected = pin;
                 sockaddr* peer = nullptr;
@@ -361,7 +367,7 @@ struct Socket {
             return s->traversal.receive(id, bytes, len);
         case picoquic_callback_n0_probe:
             if (s->ready && !s->closed)
-                s->traversal.probe(id, bytes, len, static_cast<sockaddr*>(context));
+                s->traversal.probe(id, bytes, len, static_cast<sockaddr*>(context), self.receiving);
             break;
         case picoquic_callback_datagram:
             if (s->datagrams.size() == 128) s->datagrams.pop_front();
@@ -441,11 +447,11 @@ struct Socket {
         return result;
     }
 
-    void receive() {
-        uint8_t buf[65536];
+    void receive_udp(UdpPort& port, uint8_t* buf) {
+        auto& local = port.local;
         for (unsigned i = 0; i < 64; ++i) {
             NetAddr from;
-            auto n = recvfrom(udp.value, buf, sizeof(buf), 0, from.ptr(), &from.len);
+            auto n = recvfrom(port.fd.value, buf, 65536, 0, from.ptr(), &from.len);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvfrom");
             if (!n || synthetic(from.ptr()) || (!links.empty() && !automatic)) continue;
@@ -458,6 +464,15 @@ struct Socket {
             picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
                                      picoquic_current_time());
         }
+    }
+
+    void receive() {
+        uint8_t buf[65536];
+        for (auto& port : sockets.ports) {
+            receiving = port.get();
+            receive_udp(*receiving, buf);
+        }
+        receiving = nullptr;
         for (size_t index = 0; index < links.size(); ++index) {
             for (unsigned i = 0; i < 64; ++i) {
                 EndpointId peer;
@@ -510,9 +525,11 @@ struct Socket {
                 continue;
             }
             auto len = to.storage.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+            auto port = sockets.find(to.storage.ss_family, from.ptr());
+            if (!port) continue;
             ssize_t sent;
             do {
-                sent = sendto(udp.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
+                sent = sendto(port->fd.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
             } while (sent < 0 && errno == EINTR);
             if (sent < 0 && errno != EAGAIN && c) {
                 picoquic_notify_destination_unreachable(c, picoquic_current_time(), to.ptr(),
@@ -543,6 +560,7 @@ struct Socket {
     }
 
     void run() {
+        std::vector<pollfd> fds{{wake_read.value, POLLIN, 0}};
         try {
             for (;;) {
                 Lock lock(mutex);
@@ -552,8 +570,11 @@ struct Socket {
                 if (!stopping) {
                     receive();
                     for (auto& link : links) {
-                        if (auto q = link->discovery())
-                            next_probe = std::min(next_probe, q->drive(picoquic_current_time(), udp.value, local));
+                        if (auto q = link->discovery()) {
+                            auto port = sockets.find(q->family());
+                            if (port) next_probe = std::min(next_probe, q->drive(picoquic_current_time(),
+                                                                               port->fd.value, port->local));
+                        }
                     }
                     auto routes = advertised();
                     for (auto& [c, s] : sessions) {
@@ -574,12 +595,13 @@ struct Socket {
                 }
                 changed.notify_all();
                 if (stopping) return;
-                pollfd fds[] = {{wake_read.value, POLLIN, 0}, {udp.value, POLLIN, 0}};
+                while (fds.size() <= sockets.ports.size())
+                    fds.push_back({sockets.ports[fds.size() - 1]->fd.value, POLLIN, 0});
                 auto t = picoquic_current_time();
                 auto delay = picoquic_get_next_wake_delay(engine.get(), t, 1000000);
                 if (next_probe < t + uint64_t(delay)) delay = next_probe > t ? int64_t(next_probe - t) : 0;
                 lock.unlock();
-                if (poll(fds, 2, int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
+                if (poll(fds.data(), fds.size(), int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
             }
         } catch (const std::exception& e) {
             std::lock_guard guard(mutex);
@@ -647,7 +669,25 @@ Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
     : socket_(std::make_shared<detail::Socket>(std::move(bind), seed)) {}
 
 EndpointId Endpoint::id() const { return socket_->identity.id; }
-Address Endpoint::local_addr() const { return socket_->address; }
+Address Endpoint::local_addr() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->sockets.ports.front()->bound;
+}
+
+Address Endpoint::bind_addr(Address address) {
+    std::lock_guard guard(socket_->mutex);
+    auto bound = socket_->add_bind(address);
+    socket_->wake();
+    return bound;
+}
+
+std::vector<Address> Endpoint::bound_sockets() const {
+    std::lock_guard guard(socket_->mutex);
+    std::vector<Address> all;
+    for (auto& port : socket_->sockets.ports) all.push_back(port->bound);
+    return all;
+}
+
 EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
     EndpointAddr result;
@@ -676,11 +716,11 @@ std::optional<Address> Endpoint::observed_addr() const {
 void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
     std::lock_guard guard(socket_->mutex);
     std::vector<Address> candidates;
-    if (socket_->address.ip != "0.0.0.0" && socket_->address.ip != "::")
-        candidates.push_back(socket_->address);
+    for (auto& port : socket_->sockets.ports)
+        if (!port->wildcard()) candidates.push_back(port->bound);
     for (auto& addr : addresses) {
         detail::NetAddr a(addr);
-        if (!addr.port || a.storage.ss_family != socket_->local.storage.ss_family || detail::synthetic(a.ptr()))
+        if (!addr.port || !socket_->sockets.find(a.storage.ss_family) || detail::synthetic(a.ptr()))
             throw Error("invalid external address");
         auto canonical = detail::NetAddr::decode(a.ptr());
         if (std::find(candidates.begin(), candidates.end(), canonical) == candidates.end())
@@ -773,13 +813,17 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
     struct Target {
         detail::NetAddr addr;
         std::optional<size_t> relay;
+        detail::UdpPort* port = nullptr;
     };
     std::vector<Target> targets;
     if (sock.links.empty() || sock.automatic) {
         for (auto& a : remote.addresses) {
-            if (!a.port || a.ip.contains(':') != (sock.local.storage.ss_family == AF_INET6)) continue;
+            if (!a.port) continue;
             detail::NetAddr target(a);
-            if (!detail::synthetic(target.ptr())) targets.push_back({target, std::nullopt});
+            if (detail::synthetic(target.ptr())) continue;
+            for (auto& port : sock.sockets.ports)
+                if (port->local.storage.ss_family == target.storage.ss_family)
+                    targets.push_back({target, std::nullopt, port.get()});
         }
     }
     std::vector<size_t> choices;
@@ -810,7 +854,7 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
         s->relay_index = target.relay;
         s->relay_choices = choices;
         s->alpn = std::string(alpn);
-        picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : sock.local.ptr());
+        picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : target.port->local.ptr());
         try {
             queued = false;
             bool early = request && request->size() <= detail::window;
@@ -872,7 +916,10 @@ std::vector<Path> Connection::paths() const {
         auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
         if (auto route = sock.relay_peer(peer))
             info.relay = sock.links[session_->state->relay_index.value_or(route->index)]->url();
-        else info.remote = detail::NetAddr::decode(peer);
+        else {
+            info.remote = detail::NetAddr::decode(peer);
+            info.local = detail::NetAddr::decode(reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr));
+        }
         paths.push_back(info);
     }
     return paths;
@@ -889,14 +936,20 @@ void Connection::wait_direct() {
     }
 }
 
-void Connection::open_path(const Address& remote) {
+void Connection::open_path(const Address& remote, std::optional<Address> local) {
     auto& sock = *session_->socket;
     detail::Lock lock(sock.mutex);
     auto& s = *session_->state;
     auto until = sock.deadline();
+    detail::UdpPort* source = nullptr;
+    if (local) {
+        detail::NetAddr addr(*local);
+        source = sock.sockets.find(addr.storage.ss_family, addr.ptr());
+        if (!source) throw Error("local address is not bound");
+    }
     for (;;) {
         s.check();
-        int rc = s.traversal.open(remote);
+        int rc = s.traversal.open(remote, source);
         if (rc == 0) {
             sock.wake();
             return;

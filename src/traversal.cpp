@@ -24,18 +24,22 @@ bool relayed(picoquic_path_t* p) {
 
 }
 
-void Traversal::init(picoquic_cnx_t* c, int fd, const NetAddr& bind) {
+void Traversal::init(picoquic_cnx_t* c, Bindings& sockets) {
     conn_ = c;
-    fd_ = fd;
-    bind_ = bind;
+    sockets_ = &sockets;
 }
 
 bool Traversal::valid(const Address& a) const {
     NetAddr addr(a);
-    if (addr.storage.ss_family != bind_.storage.ss_family || synthetic(addr.ptr()) ||
+    if (synthetic(addr.ptr()) ||
         a.port < 1024 || picoquic_check_port_blocked(a.port)) return false;
-    auto local = reinterpret_cast<const sockaddr*>(&bind_.storage);
-    if (loopback(local) != loopback(addr.ptr()) || !picoquic_compare_addr(local, addr.ptr())) return false;
+    bool allowed = false;
+    for (auto& port : sockets_->ports) {
+        if (port->local.storage.ss_family != addr.storage.ss_family) continue;
+        if (!picoquic_compare_addr(port->local.ptr(), addr.ptr())) return false;
+        if (loopback(port->local.ptr()) == loopback(addr.ptr())) allowed = true;
+    }
+    if (!allowed) return false;
     if (addr.storage.ss_family == AF_INET) {
         auto ip = ntohl(reinterpret_cast<sockaddr_in*>(addr.ptr())->sin_addr.s_addr);
         return ip >> 24 && (ip >> 24) < 224 && ip % 256 != 255 && ip >> 16 != 0xa9fe;
@@ -118,7 +122,16 @@ void Traversal::update_local(const std::vector<Address>& addrs) {
 
 // Match Noq's out-of-path probe convention. Use the existing CID and
 // packet-number space. The challenge is not tracked as application traffic.
-void Traversal::send_probe(uint64_t id, const Address& target, uint8_t kind, uint64_t nonce) {
+void Traversal::send_probe(uint64_t id, const Address& target, uint8_t kind, uint64_t nonce, UdpPort* source) {
+    NetAddr to(target);
+    if (!source) {
+        for (auto& port : sockets_->ports) {
+            if (port->local.storage.ss_family == to.storage.ss_family &&
+                loopback(port->local.ptr()) == loopback(to.ptr()))
+                send_probe(id, target, kind, nonce, port.get());
+        }
+        return;
+    }
     auto t = picoquic_current_time();
     if (t >= budget_time_) {
         sent_ = 0;
@@ -141,27 +154,27 @@ void Traversal::send_probe(uint64_t id, const Address& target, uint8_t kind, uin
     auto n = picoquic_protect_packet(conn_, type, payload, ctx.send_sequence++, header + 9, header,
                                     packet, sizeof(packet), crypto.aead_encrypt, crypto.pn_enc,
                                     path, path->first_tuple, t);
-    NetAddr to(target);
     if (n && n <= sizeof(packet)) {
         ++sent_;
-        sendto(fd_, packet, n, MSG_DONTWAIT, to.ptr(), to.len);
+        sendto(source->fd.value, packet, n, MSG_DONTWAIT, to.ptr(), to.len);
     }
 }
 
-void Traversal::probe(uint64_t path, const uint8_t* bytes, size_t size, const sockaddr* from) {
+void Traversal::probe(uint64_t path, const uint8_t* bytes, size_t size, const sockaddr* from, UdpPort* port) {
+    if (!port) return;
     auto address = NetAddr::decode(from);
     if (!valid(address)) return;
     for (size_t offset = 0; offset + 9 <= size && bytes[offset]; offset += 9) {
         uint64_t nonce;
         memcpy(&nonce, bytes + offset + 1, 8);
         if (bytes[offset] == picoquic_frame_type_path_challenge) {
-            send_probe(path, address, picoquic_frame_type_path_response, nonce);
+            send_probe(path, address, picoquic_frame_type_path_response, nonce, port);
         } else if (bytes[offset] == picoquic_frame_type_path_response) {
             for (auto& c : candidates_) {
                 if (c.address != address) continue;
                 auto& sent = c.challenges;
                 if (std::find(sent.begin(), sent.end(), nonce) != sent.end()) {
-                    c.answered = true;
+                    c.answered = port;
                     c.next = 0;
                     sent.clear();
                 }
@@ -208,17 +221,20 @@ void Traversal::prefer_direct(uint64_t now, bool relay_online) {
     }
 }
 
-int Traversal::open(const Address& address) {
+int Traversal::open(const Address& address, UdpPort* source) {
     if (!conn_->client_mode || !conn_->is_multipath_enabled) return -1;
     NetAddr to(address);
-    if (to.storage.ss_family != bind_.storage.ss_family || synthetic(to.ptr()) || !address.port) return -1;
+    if (!source) source = sockets_->find(to.storage.ss_family);
+    if (!source || source->local.storage.ss_family != to.storage.ss_family || synthetic(to.ptr()) || !address.port)
+        return -1;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto p = conn_->path[i];
         if (!p->path_is_demoted && !picoquic_compare_addr(to.ptr(),
-            reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr))) return 0;
+            reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr)) &&
+            !picoquic_compare_addr(source->local.ptr(), reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr))) return 0;
     }
     auto t = picoquic_current_time();
-    int rc = picoquic_probe_new_path(conn_, to.ptr(), bind_.ptr(), t);
+    int rc = picoquic_probe_new_path(conn_, to.ptr(), source->local.ptr(), t);
     // Probing changes the path list but does not reschedule an idle engine.
     if (!rc) picoquic_reinsert_by_wake_time(conn_->quic, conn_, t);
     return rc;
@@ -237,7 +253,8 @@ uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now, bool 
             for (auto& c : candidates_) {
                 c.challenges.clear();
                 c.next = 0;
-                c.answered = c.opened = false;
+                c.answered = nullptr;
+                c.opened = false;
             }
             changed_ = false;
             next_round_ = now + 15000000;
@@ -248,7 +265,7 @@ uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now, bool 
         if (c.opened || c.challenges.size() >= 9) continue;
         if (now >= c.next) {
             if (c.answered) {
-                if (!conn_->client_mode || !open(c.address)) {
+                if (!conn_->client_mode || !open(c.address, c.answered)) {
                     c.opened = true;
                     continue;
                 }

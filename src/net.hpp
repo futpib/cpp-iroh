@@ -48,6 +48,18 @@ struct NetAddr {
 
     sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
 
+    bool matches(const sockaddr* a) const {
+        if (storage.ss_family != a->sa_family) return false;
+        if (a->sa_family == AF_INET) {
+            auto local = reinterpret_cast<const sockaddr_in*>(&storage);
+            auto other = reinterpret_cast<const sockaddr_in*>(a);
+            return local->sin_port == other->sin_port && local->sin_addr.s_addr == other->sin_addr.s_addr;
+        }
+        auto local = reinterpret_cast<const sockaddr_in6*>(&storage);
+        auto other = reinterpret_cast<const sockaddr_in6*>(a);
+        return local->sin6_port == other->sin6_port && !memcmp(&local->sin6_addr, &other->sin6_addr, 16);
+    }
+
     static Address decode(const sockaddr* a) {
         char ip[INET6_ADDRSTRLEN]{};
         if (a->sa_family == AF_INET) {
@@ -60,6 +72,40 @@ struct NetAddr {
                 return {ip, ntohs(v6->sin6_port)};
         }
         throw Error("invalid socket address");
+    }
+};
+
+struct UdpPort {
+    Fd fd;
+    NetAddr local;
+    Address bound;
+
+    explicit UdpPort(const Address& address) : local(address) {
+        if (synthetic(local.ptr())) throw Error("reserved endpoint address");
+        int family = local.storage.ss_family;
+        fd.value = socket(family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd.value < 0) io_error("socket");
+        if (family == AF_INET6) {
+            int v6_only = 1;
+            if (setsockopt(fd.value, IPPROTO_IPV6, IPV6_V6ONLY, &v6_only, sizeof(v6_only))) io_error("IPV6_V6ONLY");
+        }
+        if (bind(fd.value, local.ptr(), local.len) || getsockname(fd.value, local.ptr(), &local.len))
+            io_error("bind");
+        bound = NetAddr::decode(local.ptr());
+    }
+
+    bool wildcard() const { return bound.ip == "0.0.0.0" || bound.ip == "::"; }
+};
+
+struct Bindings {
+    std::vector<std::unique_ptr<UdpPort>> ports;
+
+    UdpPort* find(int family, const sockaddr* local = nullptr) const {
+        for (auto& port : ports) {
+            if (port->local.storage.ss_family != family) continue;
+            if (!local || !local->sa_family || port->local.matches(local)) return port.get();
+        }
+        return nullptr;
     }
 };
 

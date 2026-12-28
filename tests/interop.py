@@ -234,6 +234,10 @@ if __name__ == "__main__":
     concurrent()
     migration(CPP)
     migration(RUST)
+    for flag in ["IROH_TEST_DUAL", "IROH_TEST_REBIND"]:
+        with patch.dict(os.environ, {flag: "1"}):
+            exchange(CPP, CPP, "127.0.0.1")
+            exchange(RUST, CPP, "127.0.0.1")
     for case in ["client ID", "server ID", "ALPN"]:
         reject(case)
     relayed()

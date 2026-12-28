@@ -164,6 +164,7 @@ struct Qad::Impl {
 
 Qad::Qad(const RelayConfig& config, const Relay& relay) : impl_(std::make_unique<Impl>(config, relay)) {}
 Qad::~Qad() = default;
+int Qad::family() const { return impl_->server.storage.ss_family; }
 std::optional<Address> Qad::observed() const { return impl_->result; }
 uint64_t Qad::drive(uint64_t now, int fd, NetAddr& local) { return impl_->drive(now, fd, local); }
 

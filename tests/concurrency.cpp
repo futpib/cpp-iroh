@@ -6,13 +6,20 @@
 
 int main() {
     iroh::Endpoint listener({"127.0.0.1", 0}), dialer({"127.0.0.1", 0});
+    listener.bind_addr({"::1", 0});
+    dialer.bind_addr({"::1", 0});
     listener.listen({"first", "second"});
-    auto address = listener.addr();
+    auto addresses = listener.addr();
+    assert(addresses.addresses.size() == 2);
     std::vector<std::thread> clients;
     for (int i = 0; i < 6; ++i) {
         clients.emplace_back([&, i] {
             std::string name = i % 2 ? "first" : "second";
+            auto address = addresses;
+            address.addresses = {addresses.addresses[i % 2]};
             auto c = dialer.connect(address, name);
+            auto path = c.paths().front();
+            assert(path.remote == address.addresses.front() && path.local == dialer.bound_sockets()[i % 2]);
             assert(c.remote_id() == listener.id() && c.alpn() == name);
             auto stream = c.open_bi();
             std::string message(512 * 1024 + i, 'A' + i);
@@ -42,5 +49,5 @@ int main() {
     for (auto& t : clients) t.join();
     std::sort(codes.begin(), codes.end());
     for (size_t i = 0; i < clients.size(); ++i) assert(codes[i] == 10 + i);
-    std::cout << "Six simultaneous connections, two ALPNs, independent close codes OK\n";
+    std::cout << "Six simultaneous connections, IPv4, IPv6, two ALPNs, independent close codes OK\n";
 }

@@ -84,7 +84,11 @@ Automatic mode negotiates Iroh's QUIC NAT traversal extension. Authenticated pee
 
 To discover a mapped UDP address, pass the relay's QUIC address discovery port in the third field of `RelayConfig`. For example, `ep.set_relays({{"https://relay.example.org/", "/etc/ssl/certs/ca-certificates.crt", 7842}})` runs Iroh QAD over the endpoint socket and verifies the relay name and certificate. `ep.observed_addr()` returns the latest mapping, if available. The endpoint refreshes it periodically and includes it in `ep.addr()` and NAT traversal. Omit the port to disable discovery. The relay's TCP and UDP addresses must use the same IP and the endpoint socket must match its address family.
 
-Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microseconds and per-path QUIC byte counters. `c.wait_direct()` waits for a validated UDP path. The client can use `c.open_path(address)` to initiate validation of an additional route. Check the new path appears in `c.paths()` before calling `c.abandon_path(old_id)`. Streams keep their identity across path changes.
+## Multiple sockets and migration
+
+Call `ep.bind_addr({"::1", 0})` on an IPv4 endpoint to add IPv6. Each bind returns its actual local address. `ep.local_addr()` returns the first socket and `ep.bound_sockets()` lists all sockets. Specific binds are included in tickets. Wildcard binds such as `0.0.0.0` and `::` can share the same port and are omitted from tickets. Address discovery uses the first socket matching the relay's IP family.
+
+Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microseconds and per-path QUIC byte counters. `c.wait_direct()` waits for a validated UDP path. The client can use `c.open_path(address)` to initiate validation of an additional route. To switch source ports or interfaces, call `c.open_path(address, ep.bind_addr(new_local))`. Check the new local and remote address pair appears in `c.paths()` before calling `c.abandon_path(old_id)`. Streams keep their identity across path changes.
 
 ## Behavior and limits
 
@@ -97,7 +101,7 @@ Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microsecond
 
 ## Verification
 
-`make check` runs the FTLC unit tests. `make test` also requires Python 3, the OpenSSL CLI and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks hybrid-only and classical-only peers, endpoint identities, tickets, session resumption, 0-RTT acceptance and rejection, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite starts a local Rust HTTPS relay, checks certificate rejection, upgrades a relay-only ticket to UDP and checks the byte counters on the direct path. A second test keeps a single stream alive across two Rust relay outages and checks reconnection. The suite also migrates a live stream through a second UDP port, retires the original path and verifies the payload with both implementations. A local HTTPS fixture passes signed DNS data between C++ and Rust `iroh-dns` and checks rejection of an altered signature. No public relays or discovery servers are contacted.
+`make check` runs the FTLC unit tests. `make test` also requires Python 3, the OpenSSL CLI and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks hybrid-only and classical-only peers, endpoint identities, tickets, session resumption, 0-RTT acceptance and rejection, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite starts a local Rust HTTPS relay, checks certificate rejection, upgrades a relay-only ticket to UDP and checks the byte counters on the direct path. A second test keeps a single stream alive across two Rust relay outages and checks reconnection. The suite also migrates a live stream to a second UDP port or from IPv4 to IPv6, retires the original path and verifies the payload with both implementations. A local HTTPS fixture passes signed DNS data between C++ and Rust `iroh-dns` and checks rejection of an altered signature. No public relays or discovery servers are contacted.
 
 To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
 

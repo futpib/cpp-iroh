@@ -31,6 +31,14 @@ int main() {
     rejects([] { iroh::EndpointId::parse("xyz"); });
     rejects([&] { ep.connect(ep.addr(), "test"); });
     rejects([&] { ep.accept(""); });
+    rejects([&] { ep.bind_addr(ep.local_addr()); });
+    rejects([&] { ep.bind_addr({"unresolved", 0}); });
+    assert(ep.bound_sockets().size() == 1);
+    iroh::Endpoint wildcard({"0.0.0.0", 0});
+    assert(wildcard.bind_addr({"::", wildcard.local_addr().port}).port == wildcard.local_addr().port);
+    assert(wildcard.bound_sockets().size() == 2 && wildcard.addr().addresses.empty());
+    wildcard.set_external_addresses({{"203.0.113.1", 8888}, {"2001:db8::1", 9999}});
+    assert(wildcard.addr().addresses.size() == 2);
     ep.set_timeout(10);
     try {
         ep.accept("test");
