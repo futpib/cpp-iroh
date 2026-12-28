@@ -1,0 +1,113 @@
+--- a/picotls.h
++++ b/picotls.h
+@@ -998,6 +998,8 @@
+      * if set, the server requests client certificates to authenticate the client
+      */
+     unsigned require_client_authentication : 1;
++    /* Application caches the authenticated client with each single-use ticket. */
++    unsigned authenticated_tickets : 1;
+     /**
+      * if set, EOED will not be emitted or accepted
+      */
+--- a/picotls.c
++++ b/picotls.c
+@@ -1967,7 +1967,7 @@
+
+     ptls_buffer_init(&session_id, session_id_smallbuf, sizeof(session_id_smallbuf));
+
+-    { /* calculate verify-data that will be sent by the client */
++    if (tls->state != PTLS_STATE_SERVER_POST_HANDSHAKE) { /* predict the client Finished only when sending early */
+         size_t orig_off = emitter->buf->off;
+         if (tls->pending_handshake_secret != NULL && !tls->ctx->omit_end_of_early_data) {
+             assert(tls->state == PTLS_STATE_SERVER_EXPECT_END_OF_EARLY_DATA);
+@@ -5034,9 +5034,13 @@
+     if ((ret = report_unknown_extensions(tls, properties, ch->unknown_extensions)) != 0)
+         goto Exit;
+
++    /* A full handshake authenticates both certificates. A resumed handshake
++     * requires an application-provided, identity-bound ticket and fresh DHE. */
++    int resume_authenticated = tls->ctx->authenticated_tickets && tls->ctx->require_dhe_on_psk &&
++                               tls->ctx->pre_shared_key.identity.base == NULL;
+     /* try psk handshake */
+     if (ch->psk.hash_end != 0 && (ch->psk.ke_modes & ((1u << PTLS_PSK_KE_MODE_PSK) | (1u << PTLS_PSK_KE_MODE_PSK_DHE))) != 0 &&
+-        !tls->ctx->require_client_authentication &&
++        (!tls->ctx->require_client_authentication || resume_authenticated) &&
+         ((!is_second_flight && tls->ctx->encrypt_ticket != NULL) || tls->ctx->pre_shared_key.identity.base != NULL)) {
+         if ((ret = try_psk_handshake(tls, &psk_index, &accept_early_data, ch,
+                                      ptls_iovec_init(message.base, ch->psk.hash_end - message.base), is_second_flight)) != 0) {
+@@ -5051,13 +5055,8 @@
+         goto Exit;
+     }
+
+-    /* If client authentication is enabled, we always force a full handshake.
+-     * TODO: Check for `post_handshake_auth` extension and if that is present, do not force full handshake!
+-     *       Remove also the check `!require_client_authentication` above.
+-     *
+-     * adjust key_schedule, determine handshake mode
+-     */
+-    if (psk_index == SIZE_MAX || tls->ctx->require_client_authentication) {
++    /* A missing or rejected session always requires full authentication. */
++    if (psk_index == SIZE_MAX) {
+         ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
+         if (!is_second_flight) {
+             assert(tls->key_schedule->generation == 0);
+@@ -5084,9 +5083,8 @@
+         }
+     }
+
+-    /* determine the number of tickets to send; none when client authentication is required, as resumption is refused, or when an
+-     * external PSK is configured, as every handshake uses that PSK */
+-    if (ch->psk.ke_modes != 0 && tls->ctx->ticket_lifetime != 0 && !tls->ctx->require_client_authentication &&
++    if (ch->psk.ke_modes != 0 && tls->ctx->ticket_lifetime != 0 &&
++        (!tls->ctx->require_client_authentication || resume_authenticated) &&
+         tls->ctx->pre_shared_key.identity.base == NULL) {
+         if (ch->ticket_request.new_session_count != 0) {
+             tls->server.num_tickets_to_send =
+@@ -5327,14 +5325,14 @@
+         } else {
+             tls->state = PTLS_STATE_SERVER_EXPECT_END_OF_EARLY_DATA;
+         }
+-    } else if (tls->ctx->require_client_authentication) {
++    } else if (tls->ctx->require_client_authentication && !tls->is_psk_handshake) {
+         tls->state = PTLS_STATE_SERVER_EXPECT_CERTIFICATE;
+     } else {
+         tls->state = PTLS_STATE_SERVER_EXPECT_FINISHED;
+     }
+
+     /* send session ticket if necessary */
+-    if (tls->server.num_tickets_to_send != 0) {
++    if (tls->server.num_tickets_to_send != 0 && !tls->ctx->require_client_authentication) {
+         assert(tls->ctx->ticket_lifetime != 0);
+         for (uint8_t i = 0; i < tls->server.num_tickets_to_send; ++i)
+             if ((ret = send_session_ticket(tls, emitter, i)) != 0)
+@@ -5366,7 +5364,7 @@
+     return ret;
+ }
+
+-static int server_handle_finished(ptls_t *tls, ptls_iovec_t message)
++static int server_handle_finished(ptls_t *tls, ptls_message_emitter_t *emitter, ptls_iovec_t message)
+ {
+     int ret;
+
+@@ -5381,6 +5379,12 @@
+     ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
+
+     tls->state = PTLS_STATE_SERVER_POST_HANDSHAKE;
++    /* The transcript now includes the real client credentials and Finished. */
++    if (tls->ctx->require_client_authentication && tls->ctx->authenticated_tickets) {
++        for (uint8_t i = 0; i < tls->server.num_tickets_to_send; ++i)
++            if ((ret = send_session_ticket(tls, emitter, i)) != 0)
++                return ret;
++    }
+     return 0;
+ }
+
+@@ -6162,7 +6166,7 @@
+         break;
+     case PTLS_STATE_SERVER_EXPECT_FINISHED:
+         if (type == PTLS_HANDSHAKE_TYPE_FINISHED && is_end_of_record) {
+-            ret = server_handle_finished(tls, message);
++            ret = server_handle_finished(tls, emitter, message);
+         } else {
+             ret = PTLS_ALERT_UNEXPECTED_MESSAGE;
+         }

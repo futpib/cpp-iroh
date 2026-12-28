@@ -43,6 +43,19 @@ auto second = ep.accept();
 
 Dispatch each connection to an application thread or handle them sequentially. `connection.alpn()` identifies the negotiated protocol. The single-protocol convenience overload `accept(alpn, expected_id)` configures the listener before waiting. Use a consistent listener configuration while accepting concurrently. Each call times out independently. See [the concurrency test](tests/concurrency.cpp) for a runnable example.
 
+## Resuming a session
+
+Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction and a ten-minute lifetime. Call `ep.clear_sessions()` to forget them. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.
+
+Regular `connect` waits for authentication. For a request that is safe to replay, the client can send it with the handshake on the first bidirectional stream.
+
+```cpp
+auto [c, response] = ep.connect_0rtt(peer, "my-protocol/1", "get-version");
+auto version = response.read_to_end(1024);
+```
+
+The request half is already finished. Without a usable ticket or if early data is rejected, the request goes over the authenticated connection. Inspect `c.resumed()` and `c.early_data_accepted()` separately. Early data is optional even when the session resumes. A C++ server must explicitly enable it with `ep.set_accept_0rtt(true)` before listening. Treat 0-RTT as replayable. Avoid it for state changes or operations that must run exactly once.
+
 ## Finding an endpoint by ID
 
 ```cpp
@@ -74,14 +87,14 @@ Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microsecond
 - Choose the same ALPN on both sides (1–255 bytes, no NUL). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
 - Blocking API with one QUIC worker per endpoint and a separate WebSocket worker for each configured relay. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
-- This is an experimental transport subset. No automatic publishing, session resumption, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
+- This is an experimental transport subset. No automatic publishing, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
 
 ## Verification
 
-`make check` runs the FTLC unit tests. `make test` also requires Python 3, the OpenSSL CLI and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks hybrid-only and classical-only peers, endpoint identities, tickets, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite starts a local Rust HTTPS relay, checks certificate rejection, upgrades a relay-only ticket to UDP and checks the byte counters on the direct path. A second test keeps a single stream alive across two Rust relay outages and checks reconnection. The suite also migrates a live stream through a second UDP port, retires the original path and verifies the payload with both implementations. A local HTTPS fixture passes signed DNS data between C++ and Rust `iroh-dns` and checks rejection of an altered signature. No public relays or discovery servers are contacted.
+`make check` runs the FTLC unit tests. `make test` also requires Python 3, the OpenSSL CLI and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks hybrid-only and classical-only peers, endpoint identities, tickets, session resumption, 0-RTT acceptance and rejection, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite starts a local Rust HTTPS relay, checks certificate rejection, upgrades a relay-only ticket to UDP and checks the byte counters on the direct path. A second test keeps a single stream alive across two Rust relay outages and checks reconnection. The suite also migrates a live stream through a second UDP port, retires the original path and verifies the payload with both implementations. A local HTTPS fixture passes signed DNS data between C++ and Rust `iroh-dns` and checks rejection of an altered signature. No public relays or discovery servers are contacted.
 
 To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
 
 Run `make test-nat` to exercise the cloned Rust workspace with two separate Linux NAT routers, filtered forwarding and a local HTTPS/QAD relay. The test starts with relay-only tickets, checks the translated addresses and direct traffic, and repeats with UDP blocked from the outset or cut off 256 KiB into the exchange. Set `IROH_TEST_REFERENCE_BASELINE=1` to add the Rust-to-Rust path loss control. This test requires unprivileged user and network namespaces, iproute2, nftables and util-linux. It creates only disposable network namespaces and refuses to configure an existing network. It models real kernel packet filtering and address translation locally. Public ISP behavior can differ.
 
-The [dependency build](tools/deps.sh) selects picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts picoquic for mutual raw public keys and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.
+The [dependency build](tools/deps.sh) selects picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts picoquic for mutual raw public keys and NAT traversal, enables authenticated session tickets in picotls and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.

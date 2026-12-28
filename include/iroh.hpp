@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace iroh {
@@ -76,6 +77,7 @@ public:
 
 private:
     friend class Connection;
+    friend class Endpoint;
     Stream(std::shared_ptr<detail::Session> session, int64_t id);
     std::shared_ptr<detail::Session> session_;
     std::shared_ptr<detail::Flow> flow_;
@@ -87,6 +89,8 @@ public:
     EndpointId remote_id() const;
     std::string alpn() const;
     bool hybrid_key_exchange() const;
+    bool resumed() const;
+    bool early_data_accepted() const;
     bool multipath() const;
     std::vector<Path> paths() const;
     void wait_direct();
@@ -133,12 +137,19 @@ public:
     void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
-    void listen(const std::vector<std::string>& alpns);
+    void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer = std::nullopt);
     Connection accept();
+    void set_accept_0rtt(bool enabled);
+    void clear_sessions();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
+    // Sends a single replay-safe request on the first bidirectional stream.
+    std::pair<Connection, Stream> connect_0rtt(const EndpointAddr& remote, std::string_view alpn,
+                                              std::string_view replay_safe_request);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
 
 private:
+    Connection dial(const EndpointAddr& remote, std::string_view alpn,
+                    std::optional<std::string_view> request, bool& queued);
     std::shared_ptr<detail::Socket> socket_;
 };
 

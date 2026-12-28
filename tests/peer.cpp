@@ -64,6 +64,40 @@ static void echo(iroh::Connection c) {
     c.wait_closed();
 }
 
+static void sessions(iroh::Endpoint& ep, const char* ticket, std::string_view alpn) {
+    std::optional<iroh::EndpointId> identity;
+    for (int round = 0; round < 3; ++round) {
+        bool reject = round == 2 && std::getenv("IROH_TEST_CLEAR");
+        if (reject && !ticket) ep.clear_sessions();
+        std::string msg = "request " + std::to_string(round);
+        auto verify = [&](iroh::Connection& c) {
+            if (!identity) {
+                identity = c.remote_id();
+                std::cout << "peer " << identity->hex() << std::endl;
+            }
+            std::cerr << "C++ round " << round << " resumed=" << c.resumed()
+                      << " early=" << c.early_data_accepted() << '\n';
+            check(c.remote_id() == *identity && c.alpn() == alpn && c.hybrid_key_exchange());
+            check(c.resumed() == (round && !reject));
+            check(c.early_data_accepted() == (round && !reject));
+        };
+        if (ticket) {
+            auto [c, stream] = ep.connect_0rtt(iroh::EndpointAddr::parse(ticket), alpn, msg);
+            verify(c);
+            check(stream.read_to_end(64) == msg);
+            c.close();
+        } else {
+            auto c = ep.accept();
+            verify(c);
+            auto stream = c.accept_bi();
+            check(stream.read_to_end(64) == msg);
+            stream.write_all(msg);
+            stream.finish();
+            c.wait_closed();
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc < 4) return 2;
@@ -90,11 +124,17 @@ int main(int argc, char** argv) {
             else ep.use_relay(url, ca);
             check(ep.addr().addresses.empty() != upgrade);
         }
+        if (std::getenv("IROH_TEST_SESSIONS")) ep.set_accept_0rtt(true);
         bool multi = argv[1] == "multi"sv;
-        if (multi || (serve && argc == 4)) ep.listen({std::string(alpn)});
+        if (multi || serve) ep.listen({std::string(alpn)}, argc == 5 ?
+            std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt);
         auto advertised = ep.addr();
         if (upgrade && !std::getenv("IROH_TEST_DIRECT_FIRST")) advertised.addresses.clear();
         std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << advertised.ticket() << std::endl;
+        if (std::getenv("IROH_TEST_SESSIONS")) {
+            sessions(ep, serve ? nullptr : argv[4], alpn);
+            return 0;
+        }
         if (multi) {
             std::vector<iroh::Connection> all;
             for (int i = 0; i < 4; ++i) {
@@ -107,7 +147,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto c = serve
-            ? ep.accept(alpn, argc == 5 ? std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt)
+            ? ep.accept()
             : ep.connect(iroh::EndpointAddr::parse(argv[4]), alpn);
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);

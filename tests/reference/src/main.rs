@@ -117,6 +117,75 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
     }
 }
 
+async fn sessions(ep: &Endpoint, args: &[String], alpn: &[u8]) {
+    use iroh::endpoint::ZeroRttStatus;
+    let mut peer = None;
+    for round in 0..3 {
+        let msg = format!("request {round}");
+        let reject = round == 2 && env::var_os("IROH_TEST_CLEAR").is_some();
+        let c = if args[1] == "serve" {
+            let incoming = ep.accept().await.unwrap().accept().unwrap().into_0rtt();
+            let (mut tx, mut rx) = incoming.accept_bi().await.unwrap();
+            let c = incoming.handshake_completed().await.unwrap();
+            eprintln!("Rust round {round}, incoming 0-RTT={}", rx.is_0rtt());
+            assert_eq!(rx.read_to_end(64).await.unwrap(), msg.as_bytes());
+            tx.write_all(msg.as_bytes()).await.unwrap();
+            tx.finish().unwrap();
+            c
+        } else {
+            let remote: EndpointTicket = args[4].parse().unwrap();
+            let connecting = ep
+                .connect_with_opts(remote.endpoint_addr().clone(), alpn, Default::default())
+                .await
+                .unwrap();
+            let (conn, mut rx) = match connecting.into_0rtt() {
+                Err(connecting) => {
+                    assert_eq!(round, 0);
+                    let conn = connecting.await.unwrap();
+                    let (mut tx, rx) = conn.open_bi().await.unwrap();
+                    tx.write_all(msg.as_bytes()).await.unwrap();
+                    tx.finish().unwrap();
+                    (conn, rx)
+                }
+                Ok(early) => {
+                    assert!(round > 0);
+                    let (mut tx, rx) = early.open_bi().await.unwrap();
+                    tx.write_all(msg.as_bytes()).await.unwrap();
+                    tx.finish().unwrap();
+                    match early.handshake_completed().await.unwrap() {
+                        ZeroRttStatus::Accepted(conn) => {
+                            assert!(!reject);
+                            eprintln!("Rust 0-RTT accepted");
+                            (conn, rx)
+                        }
+                        ZeroRttStatus::Rejected(conn) => {
+                            assert!(reject);
+                            eprintln!("Rust 0-RTT rejected, retrying");
+                            let (mut tx, rx) = conn.open_bi().await.unwrap();
+                            tx.write_all(msg.as_bytes()).await.unwrap();
+                            tx.finish().unwrap();
+                            (conn, rx)
+                        }
+                    }
+                }
+            };
+            assert_eq!(rx.read_to_end(64).await.unwrap(), msg.as_bytes());
+            conn
+        };
+        if peer.is_none() {
+            println!("peer {}", c.remote_id());
+            peer = Some(c.remote_id());
+        }
+        assert_eq!(Some(c.remote_id()), peer);
+        assert_eq!(c.alpn(), alpn);
+        if args[1] == "serve" {
+            c.closed().await;
+        } else {
+            c.close(0u32.into(), b"done");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     if let Ok(filter) = env::var("IROH_TEST_LOG") {
@@ -188,6 +257,13 @@ async fn main() {
         address.with_ip_addr(bound)
     });
     println!("{} {} {}", ep.id(), bound.port(), ticket);
+    if env::var_os("IROH_TEST_SESSIONS").is_some() {
+        tokio::time::timeout(Duration::from_secs(15), sessions(&ep, &args, alpn))
+            .await
+            .unwrap();
+        ep.close().await;
+        return;
+    }
     let deadline = if env::var_os("IROH_TEST_LOSS").is_some() {
         45
     } else {

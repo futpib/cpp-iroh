@@ -9,7 +9,7 @@ OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/addr
 .PHONY: all check test reference install clean
 all: build/libiroh.a build/echo
 
-build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch src/mbed_config.h src/dependency-warnings.h
+build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch tools/picotls.patch src/mbed_config.h src/dependency-warnings.h
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
@@ -26,9 +26,10 @@ build/echo: examples/echo.cpp build/libiroh.a
 build/%: tests/%.cpp build/libiroh.a
 	$(FTLC) $(FLAGS) -Iinclude $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency
+check: build/unit build/concurrency build/sessions
 	./build/unit
 	./build/concurrency
+	./build/sessions
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml

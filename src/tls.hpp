@@ -1,5 +1,6 @@
 #pragma once
 #include "iroh.hpp"
+#include <deque>
 #include <picotls.h>
 #include <picotls/minicrypto.h>
 #include <picoquic.h>
@@ -15,13 +16,37 @@ struct Identity {
     uint8_t secret[64]{};
 };
 
+struct Ticket {
+    Ticket() = default;
+    Ticket(const Ticket&) = delete;
+    ~Ticket();
+    Seed handle{};
+    EndpointId peer;
+    std::string alpn;
+    uint64_t expires = 0;
+    std::vector<uint8_t> data;
+    bool early = false;
+    picoquic_tp_t limits{};
+};
+
+struct Tickets {
+    std::deque<std::unique_ptr<Ticket>> issued, received;
+    void clear();
+    void prune();
+};
+
 struct Auth {
+    Tickets* tickets = nullptr;
+    std::optional<EndpointId> resumed_peer;
+    std::unique_ptr<Ticket> offered;
     Identity* identity = nullptr;
     EndpointId peer;
     std::optional<EndpointId> expected;
     bool verified = false;
     bool signed_local = false;
     const char* failure = nullptr;
+    bool authenticated(ptls_t* tls) const;
+    void resume(picoquic_cnx_t* conn, const std::string& alpn, bool early);
 };
 
 Auth& auth_for(picoquic_cnx_t* conn);

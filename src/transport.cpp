@@ -65,6 +65,8 @@ struct State {
     bool client = false;
     bool ready = false;
     bool hybrid = false;
+    bool resumed = false;
+    bool early_data = false;
     bool closed = false;
     bool announced = false;
     uint64_t code = 0;
@@ -119,6 +121,7 @@ struct State {
 // picoquic and the per-connection queues accessed by application threads.
 struct Socket {
     Identity identity;
+    Tickets tickets;
     NetAddr local;
     NetAddr relay_local{{"fd69:726f:6800::", 1}};
     Address address;
@@ -218,6 +221,7 @@ struct Socket {
             s->conn = c;
             s->client = picoquic_is_client(c);
             s->auth.identity = &identity;
+            s->auth.tickets = &tickets;
             s->traversal.init(c, udp.value, local);
             if (!s->client) {
                 s->auth.expected = pin;
@@ -278,13 +282,15 @@ struct Socket {
         case picoquic_callback_ready: {
             auto tls = tls_handle(c);
             auto alpn = ptls_get_negotiated_protocol(tls);
-            if (!s->auth.verified || !s->auth.signed_local || !ptls_handshake_is_complete(tls) ||
-                !alpn || s->alpn != alpn || s->auth.peer == self.identity.id || s->auth.failure) {
+            if (!s->auth.authenticated(tls) || !alpn || s->alpn != alpn) {
                 s->error = "incomplete Iroh authentication";
                 self.announce(s);
                 return -1;
             }
             s->hybrid = ptls_get_negotiated_group(tls) == PTLS_GROUP_X25519MLKEM768;
+            s->resumed = ptls_is_psk_handshake(tls);
+            s->early_data = s->client ? c->zero_rtt_data_accepted && c->nb_zero_rtt_sent
+                                      : c->nb_zero_rtt_received != 0;
             s->ready = true;
             picoquic_enable_keep_alive(c, 5000000);
             self.announce(s);
@@ -650,9 +656,9 @@ void Endpoint::set_timeout(uint32_t milliseconds) {
     socket_->timeout = milliseconds;
 }
 
-void Endpoint::listen(const std::vector<std::string>& alpns) {
+void Endpoint::listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer) {
     std::lock_guard guard(socket_->mutex);
-    socket_->listen(alpns, std::nullopt);
+    socket_->listen(alpns, peer);
 }
 
 Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> peer) {
@@ -678,7 +684,37 @@ Connection Endpoint::accept() {
     return Connection(std::make_shared<detail::Session>(socket_, s));
 }
 
+void Endpoint::set_accept_0rtt(bool enabled) {
+    std::lock_guard guard(socket_->mutex);
+    picoquic_set_accept_0rtt(socket_->engine.get(), enabled);
+}
+
+void Endpoint::clear_sessions() {
+    std::lock_guard guard(socket_->mutex);
+    socket_->tickets.clear();
+}
+
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
+    bool queued = false;
+    return dial(remote, alpn, std::nullopt, queued);
+}
+
+std::pair<Connection, Stream> Endpoint::connect_0rtt(const EndpointAddr& remote, std::string_view alpn,
+                                                    std::string_view request) {
+    bool queued = false;
+    auto c = dial(remote, alpn, request, queued);
+    if (queued) {
+        std::lock_guard guard(socket_->mutex);
+        return {c, Stream(c.session_, 0)};
+    }
+    auto stream = c.open_bi();
+    stream.write_all(request);
+    stream.finish();
+    return {c, stream};
+}
+
+Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
+                          std::optional<std::string_view> request, bool& queued) {
     detail::validate_alpn(alpn);
     if (remote.id == id()) throw Error("cannot connect to self");
     auto& sock = *socket_;
@@ -726,7 +762,20 @@ Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) 
         s->alpn = std::string(alpn);
         picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : sock.local.ptr());
         try {
+            queued = false;
+            bool early = request && request->size() <= detail::window;
+            s->auth.resume(c, s->alpn, early);
             if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
+            if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
+                request->size() <= c->remote_parameters.initial_max_stream_data_bidi_remote &&
+                request->size() <= c->maxdata_remote) {
+                auto data = reinterpret_cast<const uint8_t*>(request->data());
+                if (picoquic_add_to_stream(c, 0, data, request->size(), 1)) throw Error("early data queue failed");
+                auto flow = std::make_shared<detail::Flow>();
+                flow->finished = true;
+                s->flows[0] = std::move(flow);
+                queued = true;
+            }
             sock.wake();
             while (!s->ready) {
                 s->check();
@@ -750,6 +799,8 @@ Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std:
 EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
 std::string Connection::alpn() const { return session_->state->alpn; }
 bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
+bool Connection::resumed() const { return session_->state->resumed; }
+bool Connection::early_data_accepted() const { return session_->state->early_data; }
 
 bool Connection::multipath() const {
     std::lock_guard guard(session_->socket->mutex);

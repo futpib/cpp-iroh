@@ -27,10 +27,13 @@ mkdir -p quic
 cp picoquic/picoquic/*.[ch] quic/
 patch --silent -d quic -p1 < ../tools/picoquic.patch
 
+cp picotls/include/picotls.h picotls/lib/picotls.c generated/
+patch --silent -d generated -p1 < ../tools/picotls.patch
+
 # FTLC 0.4.25 otherwise skips the indirect exchange callback when it
 # sees differently qualified versions of this self-referential type.
-sed 's/const struct st_ptls_key_exchange_algorithm_t/struct st_ptls_key_exchange_algorithm_t/g' \
-    picotls/include/picotls.h > generated/picotls.h
+sed -i 's/const struct st_ptls_key_exchange_algorithm_t/struct st_ptls_key_exchange_algorithm_t/g' \
+    generated/picotls.h
 
 mkdir -p objects
 cd objects
@@ -49,7 +52,7 @@ s=../sodium/src/libsodium
     "$q"/{token_store,tls_api,tp_names,transport,unified_log,util}.c
 mv transport.o quic_transport.o
 "${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
-    "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
+    -I"$p/lib" ../generated/picotls.c "$p"/lib/{hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
 "${compile[@]}" -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
 "${compile[@]}" -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
