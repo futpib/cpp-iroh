@@ -73,6 +73,8 @@ struct State {
     uint64_t backup_at = 0;
     std::string alpn;
     bool client = false;
+    bool sent_packet = false;
+    int route_error = 0;
     bool ready = false;
     bool hybrid = false;
     bool resumed = false;
@@ -531,10 +533,21 @@ struct Socket {
             do {
                 sent = sendto(port->fd.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
             } while (sent < 0 && errno == EINTR);
-            if (sent < 0 && errno != EAGAIN && c) {
-                picoquic_notify_destination_unreachable(c, picoquic_current_time(), to.ptr(),
-                                                         from.ptr(), index, errno);
+            auto err = sent < 0 ? errno : 0;
+            if (c && c->client_mode && c->cnx_state < picoquic_state_ready) {
+                auto it = sessions.find(c);
+                if (it != sessions.end()) {
+                    auto& s = *it->second;
+                    if (!err) s.sent_packet = true;
+                    // Only retry immediately when no handshake packet left this socket.
+                    if (!s.sent_packet && (err == ENETUNREACH || err == EHOSTUNREACH ||
+                        err == ENETDOWN || err == EADDRNOTAVAIL || err == EAFNOSUPPORT))
+                        s.route_error = err;
+                }
             }
+            if (err && err != EAGAIN && c)
+                picoquic_notify_destination_unreachable(c, picoquic_current_time(), to.ptr(),
+                                                         from.ptr(), index, err);
         }
         wake();
     }
@@ -887,11 +900,16 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
                 queued = true;
             }
             sock.wake();
-            while (!s->ready) {
+            while (!s->ready && !s->route_error) {
                 s->check();
                 sock.wait(lock, until);
             }
             s->check();
+            if (s->route_error) {
+                picoquic_delete_cnx(c);
+                if (remaining) continue;
+                throw Error(std::string("unreachable Iroh destination: ") + strerror(s->route_error));
+            }
             return Connection(std::make_shared<detail::Session>(socket_, s));
         } catch (const Timeout&) {
             if (s->conn) picoquic_delete_cnx(s->conn);

@@ -39,6 +39,31 @@ int main() {
     assert(wildcard.bound_sockets().size() == 2 && wildcard.addr().addresses.empty());
     wildcard.set_external_addresses({{"203.0.113.1", 8888}, {"2001:db8::1", 9999}});
     assert(wildcard.addr().addresses.size() == 2);
+    iroh::Endpoint dialer({"::1", 0});
+    dialer.bind_addr({"127.0.0.1", 0});
+    ep.listen({"test"});
+    iroh::EndpointAddr remote{ep.id(), {{"::ffff:127.0.0.1", ep.local_addr().port}}, {}};
+    try {
+        dialer.connect(remote, "test");
+        return 1;
+    } catch (const iroh::Error& e) {
+        assert(std::string_view(e.what()).contains("unreachable Iroh destination"));
+    }
+    remote.addresses.push_back(ep.local_addr());
+    auto c = dialer.connect(remote, "test");
+    auto d = ep.accept();
+    assert(c.remote_id() == ep.id() && d.remote_id() == dialer.id());
+    c.close();
+    d.wait_closed();
+    iroh::Endpoint other({"127.0.0.1", 0});
+    other.listen({"test"});
+    remote.addresses.front() = other.local_addr();
+    try {
+        dialer.connect(remote, "test");
+        return 1;
+    } catch (const iroh::Error& e) {
+        assert(std::string_view(e.what()).contains("peer endpoint ID mismatch"));
+    }
     ep.set_timeout(10);
     try {
         ep.accept("test");
