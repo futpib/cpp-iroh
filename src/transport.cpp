@@ -1,6 +1,7 @@
 #include "relay.hpp"
 #include "discovery.hpp"
 #include "traversal.hpp"
+#include "qad.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +33,8 @@ void validate_alpn(std::string_view name) {
         throw Error("ALPN must contain 1 to 255 non-NUL bytes");
 }
 
+} // namespace
+
 picoquic_quic_t* create_quic(picoquic_stream_data_cb_fn callback, void* arg) {
     // Serialize first use of the process-wide TLS provider registry.
     static std::mutex init;
@@ -41,8 +44,6 @@ picoquic_quic_t* create_quic(picoquic_stream_data_cb_fn callback, void* arg) {
     if (!q) throw Error("cannot initialize QUIC");
     return q;
 }
-
-} // namespace
 
 struct Flow {
     std::string received;
@@ -127,6 +128,7 @@ struct Socket {
     bool automatic = false;
     std::vector<Address> candidates;
     std::unique_ptr<Relay> relay;
+    std::unique_ptr<Qad> qad;
     std::map<uint16_t, EndpointId> relay_peers;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
@@ -333,6 +335,16 @@ struct Socket {
         return NetAddr({"fd69:726f:6800::", key});
     }
 
+    std::vector<Address> advertised() const {
+        auto result = candidates;
+        if (qad) {
+            auto addr = qad->observed();
+            if (addr && std::find(result.begin(), result.end(), *addr) == result.end())
+                result.insert(result.begin(), *addr);
+        }
+        return result;
+    }
+
     void receive() {
         uint8_t buf[65536];
         for (unsigned i = 0; i < 64; ++i) {
@@ -341,6 +353,7 @@ struct Socket {
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvfrom");
             if (!n || synthetic(from.ptr()) || (relay && !automatic)) continue;
+            if (qad && qad->receive(from, local, buf, size_t(n))) continue;
             picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
                                      picoquic_current_time());
         }
@@ -392,9 +405,11 @@ struct Socket {
                 uint64_t next_probe = UINT64_MAX;
                 if (!stopping) {
                     receive();
+                    if (qad) next_probe = qad->drive(picoquic_current_time(), udp.value, local);
+                    auto routes = advertised();
                     for (auto& [c, s] : sessions) {
                         if (s->ready && !s->closed)
-                            next_probe = std::min(next_probe, s->traversal.drive(candidates, picoquic_current_time()));
+                            next_probe = std::min(next_probe, s->traversal.drive(routes, picoquic_current_time()));
                     }
                 }
                 flush();
@@ -479,7 +494,7 @@ EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
     EndpointAddr result;
     result.id = id();
-    if (!socket_->relay || socket_->automatic) result.addresses = socket_->candidates;
+    if (!socket_->relay || socket_->automatic) result.addresses = socket_->advertised();
     if (socket_->relay) result.relays.push_back(socket_->relay->url());
     return result;
 }
@@ -488,6 +503,7 @@ void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
     std::lock_guard guard(socket_->mutex);
     if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
+    socket_->qad.reset();
     socket_->automatic = false;
     auto tp = *picoquic_get_default_tp(socket_->engine.get());
     tp.n0_max_addresses = 0;
@@ -502,8 +518,10 @@ void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
     std::string last;
     for (auto& config : relays) {
         try {
-            socket_->relay = std::make_unique<detail::Relay>(socket_->identity, config.url, config.ca_bundle,
-                                                            socket_->timeout / relays.size());
+            auto relay = std::make_unique<detail::Relay>(socket_->identity, config.url, config.ca_bundle,
+                                                        socket_->timeout / relays.size());
+            socket_->qad = config.quic_port ? std::make_unique<detail::Qad>(config, *relay) : nullptr;
+            socket_->relay = std::move(relay);
             socket_->automatic = true;
             auto tp = *picoquic_get_default_tp(socket_->engine.get());
             tp.n0_max_addresses = detail::Traversal::limit;
@@ -513,6 +531,11 @@ void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
         } catch (const Error& e) { last = e.what(); }
     }
     throw Error("no available relay: " + last);
+}
+
+std::optional<Address> Endpoint::observed_addr() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->qad ? socket_->qad->observed() : std::nullopt;
 }
 
 void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
@@ -541,6 +564,7 @@ void Endpoint::use_direct() {
     std::lock_guard guard(socket_->mutex);
     if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay.reset();
+    socket_->qad.reset();
     socket_->automatic = false;
     auto tp = *picoquic_get_default_tp(socket_->engine.get());
     tp.n0_max_addresses = 0;

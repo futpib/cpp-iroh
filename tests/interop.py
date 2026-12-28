@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess as sp
 import time
+from pathlib import Path
 import tempfile
 import threading
 from unittest.mock import patch
@@ -169,8 +170,20 @@ def relayed():
                     exchange(RUST, CPP, "127.0.0.1")
                     with patch.dict(os.environ, IROH_TEST_UPGRADE="1"):
                         print("Testing upgrades from relay-only tickets to direct paths", flush=True)
-                        for server, client in [(RUST, CPP), (CPP, RUST), (CPP, CPP)]:
+                        for server, client in [(RUST, CPP), (CPP, RUST)]:
                             exchange(server, client, "127.0.0.1")
+                        with patch.dict(os.environ, IROH_TEST_QAD_PORT=Path(cert + ".port").read_text()):
+                            exchange(CPP, CPP, "127.0.0.1")
+                        with sp.Popen([RUST, "relay", cert + ".other"], stdout=sp.PIPE, text=True) as other:
+                            try:
+                                assert other.stdout.readline().startswith("https://localhost:")
+                                env = dict(os.environ, IROH_TEST_QAD_PORT=Path(cert + ".other.port").read_text())
+                                result = sp.run(peer(CPP, "serve", "127.0.0.1"), env=env,
+                                                capture_output=True, text=True, timeout=10)
+                                assert result.returncode == 1 and "no observed address" in result.stderr, result
+                                print("Ignored address report from untrusted QUIC service", flush=True)
+                            finally:
+                                other.kill()
                         exchange(CPP, CPP, "::1")
                         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
                             silent.bind(("127.0.0.1", 0))

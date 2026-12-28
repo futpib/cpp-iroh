@@ -231,7 +231,7 @@
 -        tls_ctx->ext[1].data.len = 0;
 +        /* RFC 7250 client_certificate_type, complementing picotls's server half. */
 +        static uint8_t raw_key[] = {1, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY};
-+        tls_ctx->ext[1].type = 19;
++        tls_ctx->ext[1].type = ptls_get_context(tls_ctx->tls)->use_raw_public_keys ? 19 : 0xFFFF;
 +        tls_ctx->ext[1].data = tls_ctx->client_mode ?
 +            ptls_iovec_init(raw_key, 2) : ptls_iovec_init(raw_key + 1, 1);
 +        tls_ctx->ext[2].type = 0xFFFF;
@@ -259,7 +259,7 @@
      }
 
 -    return ret;
-+    return raw_key ? ret : PTLS_ALERT_UNSUPPORTED_CERTIFICATE;
++    return raw_key || !ptls_get_context(ctx->tls)->use_raw_public_keys ? ret : PTLS_ALERT_UNSUPPORTED_CERTIFICATE;
  }
 
  /*

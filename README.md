@@ -63,6 +63,8 @@ For automatic operation, configure a list of trusted relays with `ep.set_relays(
 
 Automatic mode negotiates Iroh's QUIC NAT traversal extension. Authenticated peers exchange candidate addresses, send protected path challenges and open a direct path after validation. The original relay path stays available as a backup. Use `ep.set_external_addresses({{"203.0.113.1", 45678}})` to supply a known mapped address. This shares it with authenticated peers.
 
+To discover a mapped UDP address, pass the relay's QUIC address discovery port in the third field of `RelayConfig`. For example, `ep.set_relays({{"https://relay.example.org/", "/etc/ssl/certs/ca-certificates.crt", 7842}})` runs Iroh QAD over the endpoint socket and verifies the relay name and certificate. `ep.observed_addr()` returns the latest mapping, if available. The endpoint refreshes it periodically and includes it in `ep.addr()` and NAT traversal. Omit the port to disable discovery. The relay's TCP and UDP addresses must use the same IP and the endpoint socket must match its address family.
+
 Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microseconds and per-path QUIC byte counters. `c.wait_direct()` waits for a validated UDP path. The client can use `c.open_path(address)` to initiate validation of an additional route. Check the new path appears in `c.paths()` before calling `c.abandon_path(old_id)`. Streams keep their identity across path changes.
 
 ## Behavior and limits

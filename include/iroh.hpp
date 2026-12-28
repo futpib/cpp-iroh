@@ -128,6 +128,7 @@ public:
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
     // Prefer UDP, choose among trusted relays, and exchange candidates with peers.
     void set_relays(const std::vector<RelayConfig>& relays);
+    std::optional<Address> observed_addr() const;
     void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;

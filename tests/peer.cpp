@@ -65,7 +65,18 @@ int main(int argc, char** argv) {
         bool upgrade = std::getenv("IROH_TEST_UPGRADE");
         if (auto url = std::getenv("IROH_TEST_RELAY")) {
             auto ca = std::getenv("IROH_TEST_CA");
-            if (upgrade) ep.set_relays({{url, ca}});
+            if (upgrade) {
+                auto qport = std::getenv("IROH_TEST_QAD_PORT");
+                ep.set_relays({{url, ca, uint16_t(qport ? std::stoi(qport) : 0)}});
+                if (qport) {
+                    for (int i = 0; i < 300 && !ep.observed_addr(); ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    auto observed = ep.observed_addr();
+                    if (!observed) throw iroh::Error("no observed address");
+                    std::cerr << "QAD observed " << observed->ip << ":" << observed->port << '\n';
+                    if (ep.local_addr().ip == "127.0.0.1") check(*observed == ep.local_addr());
+                }
+            }
             else ep.use_relay(url, ca);
             check(ep.addr().addresses.empty() != upgrade);
         }

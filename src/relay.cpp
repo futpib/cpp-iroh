@@ -410,6 +410,7 @@ Relay::~Relay() {
 }
 int Relay::fd() const { return impl_->fd; }
 const std::string& Relay::url() const { return impl_->url.canonical; }
+const std::string& Relay::host() const { return impl_->url.host; }
 
 void Relay::send(const EndpointId& dst, const uint8_t* data, size_t size) {
     std::string payload(1, 4);

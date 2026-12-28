@@ -4,14 +4,32 @@ use std::{env, net::SocketAddr, time::Duration};
 
 async fn relay(cert_path: &str) {
     use iroh_relay::server::{
-        CertConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig, testing,
+        CertConfig, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig,
     };
-    let (certs, server_config) = testing::self_signed_tls_certs_and_config();
-    std::fs::write(cert_path, certs[0].as_ref()).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = env::var("IROH_TEST_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1".into());
+    let bind_ip: std::net::Ipv4Addr = host.parse().unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), host.clone(), "::1".into()])
+            .unwrap();
+    let der = cert.cert.der();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(iroh_relay::tls::default_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap();
+    std::fs::write(cert_path, der.as_ref()).unwrap();
+    let listener = std::net::TcpListener::bind((bind_ip, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
-    let url = format!("https://localhost:{port}/");
-    let mut relay = RelayConfig::new(([127, 0, 0, 1], 0));
+    let name = if bind_ip.is_loopback() {
+        "localhost"
+    } else {
+        &host
+    };
+    let url = format!("https://{name}:{port}/");
+    let mut relay = RelayConfig::new((bind_ip, 0));
     relay.tls = Some(
         TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config }).unwrap(),
     );
@@ -19,7 +37,13 @@ async fn relay(cert_path: &str) {
     relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
     let mut config = ServerConfig::default();
     config.relay = Some(relay);
-    let _server = Server::spawn(config).await.unwrap();
+    config.quic = Some(QuicConfig::new((bind_ip, 0)));
+    let server = Server::spawn(config).await.unwrap();
+    std::fs::write(
+        format!("{cert_path}.port"),
+        server.quic_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
     println!("{url}");
     std::future::pending::<()>().await;
 }
@@ -98,7 +122,10 @@ async fn main() {
     builder = builder.crypto_provider(std::sync::Arc::new(provider));
     if let Some(url) = &url {
         let cert = std::fs::read(env::var("IROH_TEST_CA").unwrap()).unwrap();
-        let relay = iroh::RelayConfig::new(url.clone(), None);
+        let quic = env::var("IROH_TEST_QAD_PORT")
+            .ok()
+            .map(|v| iroh_relay::RelayQuicConfig::new(v.parse().unwrap()));
+        let relay = iroh::RelayConfig::new(url.clone(), quic);
         builder = builder
             .ca_tls_config(iroh_relay::tls::CaTlsConfig::custom_roots([cert.into()]))
             .relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([relay])));
