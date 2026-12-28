@@ -50,6 +50,32 @@ def exchange(server, client, ip, stale=None):
                 listener.kill()
 
 
+def concurrent():
+    ip = "127.0.0.1"
+    with sp.Popen(peer(CPP, "multi", ip), stdout=sp.PIPE, text=True) as listener:
+        clients = []
+        try:
+            identity, _, ticket = listener.stdout.readline().split()
+            for _ in range(4):
+                clients.append(sp.Popen(peer(RUST, "dial", ip, ticket), stdout=sp.PIPE, text=True))
+            ids = set()
+            for proc in clients:
+                out, _ = proc.communicate(timeout=20)
+                assert proc.returncode == 0
+                local, remote = out.splitlines()
+                assert remote == "peer " + identity
+                ids.add(local.split()[0])
+            out, _ = listener.communicate(timeout=10)
+            assert listener.returncode == 0 and len(ids) == 4
+            assert set(out.splitlines()) == {"peer " + i for i in ids}
+            print("Four simultaneous Rust clients on one C++ endpoint OK", flush=True)
+        finally:
+            for proc in [listener, *clients]:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+
+
 def reject(case):
     ip = "127.0.0.1"
     wrong = "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"
@@ -117,6 +143,7 @@ if __name__ == "__main__":
         exchange(RUST, CPP, "127.0.0.1", silent)
         assert len(silent.recv(1500)) >= 1200
         print("Reached Rust peer after silent first address", flush=True)
+    concurrent()
     for case in ["client ID", "server ID", "ALPN"]:
         reject(case)
     relayed()

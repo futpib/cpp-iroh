@@ -49,6 +49,8 @@ public:
     int64_t id() const { return id_; }
     void write_all(std::string_view data);
     void finish();
+    void reset(uint64_t code = 0);
+    void stop(uint64_t code = 0);
     // An empty read means the peer sent FIN.
     std::string read(size_t max_bytes = 65536);
     std::string read_to_end(size_t limit);
@@ -73,6 +75,8 @@ public:
     void send_datagram(std::string_view data);
     std::string read_datagram();
     void wait_closed();
+    bool is_closed() const;
+    uint64_t close_code() const;
     void close(uint64_t code = 0);
 
 private:
@@ -101,6 +105,8 @@ public:
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
+    void listen(const std::vector<std::string>& alpns);
+    Connection accept();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
 

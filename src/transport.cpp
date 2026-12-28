@@ -1,505 +1,458 @@
 #include "relay.hpp"
 #include "discovery.hpp"
+#include "net.hpp"
 
 #include <algorithm>
-#include <cerrno>
-#include <cstring>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <fcntl.h>
 #include <map>
-#include <arpa/inet.h>
+#include <mutex>
 #include <poll.h>
-#include <time.h>
-#include <unistd.h>
+#include <thread>
+#include <picoquic_internal.h>
 
 namespace iroh::detail {
 
-using Time = ngtcp2_tstamp;
-constexpr size_t mtu = 1200;
+using Clock = std::chrono::steady_clock;
+using Time = Clock::time_point;
+using Lock = std::unique_lock<std::mutex>;
+using Millis = std::chrono::milliseconds;
 constexpr size_t window = 256 * 1024;
 
-Time now() {
-    timespec t{};
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return uint64_t(t.tv_sec) * NGTCP2_SECONDS + t.tv_nsec;
+uint64_t now() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
 
 namespace {
-struct Unreachable : Error { using Error::Error; };
 
-[[noreturn]] void io_error(const char* what) {
-    throw Error(std::string(what) + ": " + strerror(errno));
+void validate_alpn(std::string_view name) {
+    if (name.empty() || name.size() > 255 || name.contains('\0'))
+        throw Error("ALPN must contain 1 to 255 non-NUL bytes");
 }
 
-struct NetAddr {
-    sockaddr_storage storage{};
-    socklen_t len = sizeof(storage);
-
-    NetAddr() = default;
-    explicit NetAddr(const Address& a) {
-        if (a.ip.contains('\0')) throw Error("invalid IP");
-        if (!a.ip.contains(':')) {
-            auto* v4 = reinterpret_cast<sockaddr_in*>(&storage);
-            v4->sin_family = AF_INET;
-            v4->sin_port = htons(a.port);
-            if (inet_pton(AF_INET, a.ip.c_str(), &v4->sin_addr) != 1) throw Error("invalid IPv4");
-            len = sizeof(*v4);
-        } else {
-            auto* v6 = reinterpret_cast<sockaddr_in6*>(&storage);
-            v6->sin6_family = AF_INET6;
-            v6->sin6_port = htons(a.port);
-            if (inet_pton(AF_INET6, a.ip.c_str(), &v6->sin6_addr) != 1) throw Error("invalid IPv6");
-            len = sizeof(*v6);
-        }
-    }
-    sockaddr* ptr() { return reinterpret_cast<sockaddr*>(&storage); }
-    ngtcp2_addr quic() { return {ptr(), len}; }
-    uint16_t port() const {
-        if (storage.ss_family == AF_INET)
-            return ntohs(reinterpret_cast<const sockaddr_in*>(&storage)->sin_port);
-        return ntohs(reinterpret_cast<const sockaddr_in6*>(&storage)->sin6_port);
-    }
-};
-
-struct Packet {
-    EndpointId sender;
-    NetAddr from;
-    uint8_t data[65536];
-    size_t size = 0;
-};
-
-void random_bytes(uint8_t* buf, size_t size, const ngtcp2_rand_ctx*) {
-    ptls_minicrypto_random_bytes(buf, size);
+picoquic_quic_t* create_quic(picoquic_stream_data_cb_fn callback, void* arg) {
+    // Serialize first use of the process-wide TLS provider registry.
+    static std::mutex init;
+    std::lock_guard lock(init);
+    auto q = picoquic_create(128, nullptr, nullptr, nullptr, nullptr, callback, arg, nullptr,
+                             nullptr, nullptr, picoquic_current_time(), nullptr, nullptr, nullptr, 0);
+    if (!q) throw Error("cannot initialize QUIC");
+    return q;
 }
 
-int new_cid(ngtcp2_conn*, ngtcp2_cid* id, ngtcp2_stateless_reset_token* token,
-            size_t len, void*) {
-    id->datalen = len;
-    ptls_minicrypto_random_bytes(id->data, len);
-    ptls_minicrypto_random_bytes(token->data, sizeof(token->data));
-    return 0;
-}
-
-ngtcp2_cid random_cid() {
-    ngtcp2_cid id{};
-    id.datalen = 12;
-    ptls_minicrypto_random_bytes(id.data, id.datalen);
-    return id;
-}
-
-struct Chunk {
-    uint64_t end;
-    std::string data;
-};
-
-}
+} // namespace
 
 struct Flow {
     std::string received;
-    std::deque<Chunk> pending;
-    uint64_t written = 0;
     bool fin = false;
     bool finished = false;
     bool reset = false;
+    bool stopped = false;
     bool accepted = false;
-    bool retired = false;
 };
 
+struct State {
+    picoquic_cnx_t* conn = nullptr;
+    Auth auth;
+    std::string alpn;
+    bool client = false;
+    bool ready = false;
+    bool hybrid = false;
+    bool closed = false;
+    bool announced = false;
+    uint64_t code = 0;
+    std::string error;
+    std::map<uint64_t, std::shared_ptr<Flow>> flows;
+    std::deque<uint64_t> incoming[2];
+    std::deque<std::string> datagrams;
+
+    void check() const {
+        if (auth.failure) throw Error(auth.failure);
+        if (!error.empty()) throw Error(error);
+        if (closed || !conn) throw Closed("connection closed");
+    }
+
+    bool local(uint64_t id) const { return (id & 1) != client; }
+
+    void retire(uint64_t id, Flow& f) {
+        if (!f.accepted) return;
+        bool done = (id & 2) ? (local(id) ? f.finished : f.fin || f.reset)
+                             : (f.fin || f.reset) && f.finished;
+        if (done) flows.erase(id);
+    }
+
+    int stream(uint64_t id, uint8_t* bytes, size_t len, picoquic_call_back_event_t event) {
+        auto& entry = flows[id];
+        if (!entry) {
+            if (local(id)) { flows.erase(id); return 0; }
+            auto& q = incoming[(id & 2) != 0];
+            if (q.size() >= 128) return -1;
+            q.push_back(id);
+            entry = std::make_shared<Flow>();
+        }
+        auto& f = *entry;
+        if (event == picoquic_callback_stop_sending) {
+            f.stopped = true;
+            f.finished = true;
+            picoquic_reset_stream(conn, id, 0);
+        } else if (event == picoquic_callback_stream_reset) {
+            f.reset = true;
+        } else {
+            if (len > window - f.received.size()) return -1;
+            if (len) f.received.append(reinterpret_cast<char*>(bytes), len);
+            if (event == picoquic_callback_stream_fin) f.fin = true;
+            else picoquic_set_app_flow_control(conn, id, 1);
+        }
+        retire(id, f);
+        return 0;
+    }
+};
+
+// Only the endpoint worker performs network I/O. Its mutex also protects
+// picoquic and the per-connection queues accessed by application threads.
 struct Socket {
     Identity identity;
     NetAddr local;
     Address address;
-    int fd = -1;
+    Fd udp, wake_read, wake_write;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::thread worker;
+    bool stopping = false;
+    std::string failure;
     uint32_t timeout = 10000;
     std::unique_ptr<Relay> relay;
-    Session* active = nullptr;
+    std::map<uint16_t, EndpointId> relay_peers;
+    std::vector<std::string> protocols;
+    std::optional<EndpointId> pin;
+    std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
+    std::deque<std::shared_ptr<State>> pending;
+    std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
 
     Socket(Address addr, std::optional<Seed>& seed)
-        : identity(seed), local(addr), address(std::move(addr)) {
-        fd = socket(local.storage.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (fd < 0) io_error("socket");
-        if (bind(fd, local.ptr(), local.len) || getsockname(fd, local.ptr(), &local.len)) {
-            int e = errno;
-            close(fd);
-            errno = e;
+        : identity(seed), local(addr), address(std::move(addr)), engine(create_quic(event, this), picoquic_free) {
+        udp.value = socket(local.storage.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (udp.value < 0) io_error("socket");
+        if (bind(udp.value, local.ptr(), local.len) || getsockname(udp.value, local.ptr(), &local.len))
             io_error("bind");
-        }
-        address.port = local.port();
+        address = NetAddr::decode(local.ptr());
+        int pipe[2];
+        if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK)) io_error("pipe");
+        wake_read.value = pipe[0];
+        wake_write.value = pipe[1];
+
+        auto q = engine.get();
+        configure_tls(q, identity);
+        picoquic_set_alpn_select_fn_v2(q, select_protocol);
+        picoquic_set_cnx_deleted_callback(q, deleted, this);
+        picoquic_set_default_pmtud_policy(q, picoquic_pmtud_blocked);
+        picoquic_set_default_multipath_option(q, 1);
+        picoquic_set_max_data_control(q, 8 * window);
+        auto tp = *picoquic_get_default_tp(q);
+        tp.initial_max_streams_bidi = tp.initial_max_streams_uni = 64;
+        tp.initial_max_stream_data_bidi_local = tp.initial_max_stream_data_bidi_remote = window;
+        tp.initial_max_stream_data_uni = window;
+        tp.initial_max_data = 8 * window;
+        tp.max_idle_timeout = 30000;
+        tp.max_datagram_frame_size = 1200;
+        tp.initial_max_path_id = 4;
+        picoquic_set_default_tp(q, &tp);
+        worker = std::thread([this] { run(); });
     }
 
-    ~Socket() { close(fd); }
+    ~Socket() {
+        {
+            std::lock_guard guard(mutex);
+            stopping = true;
+            wake();
+        }
+        worker.join();
+    }
 
-    Time deadline() const { return now() + timeout * NGTCP2_MILLISECONDS; }
+    void wake() {
+        char c = 0;
+        while (::write(wake_write.value, &c, 1) < 0 && errno == EINTR) {}
+    }
 
-    bool receive(Packet& packet, Time until) {
-        if (relay) return relay->receive(packet.sender, packet.data, packet.size, until);
-        for (;;) {
-            auto t = now();
-            if (t >= until) return false;
-            auto ms = (until - t + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS;
-            pollfd p{fd, POLLIN, 0};
-            int rv = poll(&p, 1, static_cast<int>(std::min<uint64_t>(ms, 60000)));
-            if (rv == 0 || (rv < 0 && errno == EINTR)) continue;
-            if (rv < 0) io_error("poll");
-            packet.from = NetAddr{};
-            auto n = recvfrom(fd, packet.data, sizeof(packet.data), MSG_DONTWAIT,
-                              packet.from.ptr(), &packet.from.len);
-            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+    Time deadline() const { return Clock::now() + Millis(timeout); }
+
+    void check() const {
+        if (!failure.empty()) throw Error(failure);
+    }
+
+    void wait(Lock& lock, Time until) {
+        check();
+        if (Clock::now() >= until) throw Timeout("Iroh operation timed out");
+        changed.wait_until(lock, until);
+        check();
+    }
+
+    void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer) {
+        for (auto& name : alpns) validate_alpn(name);
+        if (peer && *peer == identity.id) throw Error("cannot connect to self");
+        protocols = alpns;
+        pin = peer;
+        picoquic_enforce_client_only(engine.get(), protocols.empty());
+        wake();
+    }
+
+    std::shared_ptr<State> state(picoquic_cnx_t* c) {
+        auto& s = sessions[c];
+        if (!s) {
+            s = std::make_shared<State>();
+            s->conn = c;
+            s->client = picoquic_is_client(c);
+            s->auth.identity = &identity;
+            if (!s->client) {
+                s->auth.expected = pin;
+                sockaddr* peer = nullptr;
+                picoquic_get_peer_addr(c, &peer);
+                if (auto id = relay_peer(peer)) {
+                    if (pin && !(*pin == *id)) s->auth.failure = "unexpected relay sender";
+                    s->auth.expected = *id;
+                }
+            }
+        }
+        return s;
+    }
+
+    static size_t select_protocol(picoquic_quic_t* q, picoquic_iovec_t* list, size_t count) {
+        auto& self = *static_cast<Socket*>(picoquic_get_default_callback_context(q));
+        auto c = picoquic_get_cnx_in_progress(q);
+        if (!c) return count;
+        auto s = self.state(c);
+        for (auto& name : self.protocols) {
+            for (size_t i = 0; i < count; ++i) {
+                if (name.size() == list[i].len && !memcmp(name.data(), list[i].base, list[i].len)) {
+                    s->alpn = name;
+                    return i;
+                }
+            }
+        }
+        s->auth.failure = "ALPN mismatch";
+        return count;
+    }
+
+    void announce(const std::shared_ptr<State>& s) {
+        if (s->client || s->announced) return;
+        s->announced = true;
+        if (pending.size() >= 64) {
+            if (s->conn && !s->closed) picoquic_close(s->conn, 1);
+            return;
+        }
+        pending.push_back(s);
+    }
+
+    static void deleted(picoquic_cnx_t* c, void* arg) {
+        auto& self = *static_cast<Socket*>(arg);
+        auto pos = self.sessions.find(c);
+        if (pos == self.sessions.end()) return;
+        auto s = pos->second;
+        s->closed = true;
+        s->conn = nullptr;
+        if (s->auth.failure) self.announce(s);
+        self.sessions.erase(pos);
+    }
+
+    static int event(picoquic_cnx_t* c, uint64_t id, uint8_t* bytes, size_t len,
+                     picoquic_call_back_event_t kind, void* arg, void*) {
+        auto& self = *static_cast<Socket*>(arg);
+        auto s = self.state(c);
+        switch (kind) {
+        case picoquic_callback_ready: {
+            auto tls = tls_handle(c);
+            auto alpn = ptls_get_negotiated_protocol(tls);
+            if (!s->auth.verified || !s->auth.signed_local || !ptls_handshake_is_complete(tls) ||
+                !alpn || s->alpn != alpn || s->auth.peer == self.identity.id || s->auth.failure) {
+                s->error = "incomplete Iroh authentication";
+                self.announce(s);
+                return -1;
+            }
+            s->hybrid = ptls_get_negotiated_group(tls) == PTLS_GROUP_X25519MLKEM768;
+            s->ready = true;
+            picoquic_enable_keep_alive(c, 5000000);
+            self.announce(s);
+            break;
+        }
+        case picoquic_callback_close:
+        case picoquic_callback_application_close:
+        case picoquic_callback_stateless_reset:
+            if (!s->closed) {
+                s->closed = true;
+                s->code = picoquic_get_application_error(c);
+                if (!s->ready) {
+                    s->error = "Iroh handshake failed (local " + std::to_string(picoquic_get_local_error(c)) +
+                               ", remote " + std::to_string(picoquic_get_remote_error(c)) + ")";
+                    self.announce(s);
+                }
+            }
+            break;
+        case picoquic_callback_stream_data:
+        case picoquic_callback_stream_fin:
+        case picoquic_callback_stream_reset:
+        case picoquic_callback_stop_sending:
+            return s->stream(id, bytes, len, kind);
+        case picoquic_callback_datagram:
+            if (s->datagrams.size() == 128) s->datagrams.pop_front();
+            s->datagrams.emplace_back(reinterpret_cast<char*>(bytes), len);
+            break;
+        default: break;
+        }
+        return 0;
+    }
+
+    // Isolate WebSocket identities in a separate address space. A UDP
+    // packet is never accepted with a synthetic relay address.
+    static bool synthetic(const sockaddr* a) {
+        if (!a || a->sa_family != AF_INET6) return false;
+        static const uint8_t prefix[16] = {0xfd, 0x69, 0x72, 0x6f, 0x68};
+        return !memcmp(&reinterpret_cast<const sockaddr_in6*>(a)->sin6_addr, prefix, 16);
+    }
+
+    const EndpointId* relay_peer(const sockaddr* a) const {
+        if (!synthetic(a)) return nullptr;
+        auto p = relay_peers.find(ntohs(reinterpret_cast<const sockaddr_in6*>(a)->sin6_port));
+        return p == relay_peers.end() ? nullptr : &p->second;
+    }
+
+    NetAddr label(EndpointId id) {
+        uint16_t key = 10240;
+        for (auto& [n, peer] : relay_peers) {
+            if (peer == id) return NetAddr({"fd69:726f:6800::", n});
+            key = n + 1;
+        }
+        if (relay_peers.size() >= 4096) throw Error("too many relay peers");
+        relay_peers[key] = id;
+        return NetAddr({"fd69:726f:6800::", key});
+    }
+
+    void receive() {
+        uint8_t buf[65536];
+        for (unsigned i = 0; i < 64; ++i) {
+            NetAddr from;
+            auto n = recvfrom(udp.value, buf, sizeof(buf), 0, from.ptr(), &from.len);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvfrom");
-            if (!n) continue;
-            packet.size = size_t(n);
-            return true;
+            if (!n || synthetic(from.ptr()) || relay) continue;
+            picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
+                                     picoquic_current_time());
+        }
+        if (!relay) return;
+        for (unsigned i = 0; i < 64; ++i) {
+            EndpointId peer;
+            size_t n;
+            if (!relay->receive(peer, buf, n, 0)) break;
+            auto from = label(peer);
+            picoquic_incoming_packet(engine.get(), buf, n, from.ptr(), local.ptr(), 0, 0,
+                                     picoquic_current_time());
+            if (i == 63) wake();
+        }
+    }
+
+    void flush() {
+        for (unsigned i = 0; i < 64; ++i) {
+            uint8_t buf[PICOQUIC_MAX_PACKET_SIZE];
+            NetAddr from, to;
+            picoquic_cnx_t* c = nullptr;
+            int index = 0;
+            size_t n = 0;
+            int rc = picoquic_prepare_next_packet(engine.get(), picoquic_current_time(), buf, sizeof(buf),
+                                                   &n, &to.storage, &from.storage, &index, nullptr, &c);
+            if (rc || !n) return;
+            if (synthetic(to.ptr())) {
+                if (auto peer = relay_peer(to.ptr()); relay && peer) relay->send(*peer, buf, n);
+                continue;
+            }
+            auto len = to.storage.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
+            ssize_t sent;
+            do {
+                sent = sendto(udp.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
+            } while (sent < 0 && errno == EINTR);
+            if (sent < 0 && errno != EAGAIN && c) {
+                picoquic_notify_destination_unreachable(c, picoquic_current_time(), to.ptr(),
+                                                         from.ptr(), index, errno);
+            }
+        }
+        wake();
+    }
+
+    void run() {
+        try {
+            for (;;) {
+                Lock lock(mutex);
+                char tokens[256];
+                while (::read(wake_read.value, tokens, sizeof(tokens)) > 0) {}
+                if (!stopping) receive();
+                flush();
+                // The engine retires servers itself but leaves client cleanup
+                // to the owner after the QUIC draining period.
+                for (auto it = sessions.begin(); it != sessions.end();) {
+                    auto c = (it++)->first;
+                    if (picoquic_is_client(c) && picoquic_get_cnx_state(c) == picoquic_state_disconnected)
+                        picoquic_delete_cnx(c);
+                }
+                changed.notify_all();
+                if (stopping) return;
+                pollfd fds[] = {{wake_read.value, POLLIN, 0}, {udp.value, POLLIN, 0},
+                                {relay ? relay->fd() : -1, POLLIN, 0}};
+                auto delay = picoquic_get_next_wake_delay(engine.get(), picoquic_current_time(), 1000000);
+                lock.unlock();
+                if (poll(fds, 3, int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard guard(mutex);
+            failure = e.what();
+            changed.notify_all();
         }
     }
 };
 
+Auth& auth_for(picoquic_cnx_t* c) {
+    return static_cast<Socket*>(picoquic_get_callback_context(c))->state(c)->auth;
+}
+
 struct Session {
     std::shared_ptr<Socket> socket;
-    Tls tls;
-    ngtcp2_conn* conn = nullptr;
-    EndpointId relay_peer;
-    NetAddr remote;
-    ngtcp2_path path{};
-    std::map<int64_t, std::shared_ptr<Flow>> flows;
-    std::deque<int64_t> incoming[2];
-    std::deque<std::string> datagrams;
-    bool closed = false;
+    std::shared_ptr<State> state;
 
-    explicit Session(std::shared_ptr<Socket> s) : socket(std::move(s)) {
-        if (socket->active) throw Error("endpoint already in use");
-        socket->active = this;
-    }
-
-    ~Session() {
-        close(0);
-        if (conn) ngtcp2_conn_del(conn);
-        if (socket->active == this) socket->active = nullptr;
-    }
-
-    Flow& receive_flow(int64_t id) {
-        auto& entry = flows[id];
-        if (!entry) {
-            entry = std::make_shared<Flow>();
-            incoming[(id & 2) != 0].push_back(id);
-        }
-        return *entry;
-    }
-
-    // Return stream credit only after the application accepts the stream.
-    // Otherwise a peer could queue arbitrarily many empty FINs.
-    void retire(int64_t id) {
-        if (!ngtcp2_conn_is_local_stream2(conn, id)) {
-            if (id & 2) ngtcp2_conn_extend_max_streams_uni(conn, 1);
-            else ngtcp2_conn_extend_max_streams_bidi(conn, 1);
-        }
-        flows.erase(id);
-    }
-
-    static int received(ngtcp2_conn*, uint32_t flags, int64_t id, uint64_t,
-                        const uint8_t* data, size_t len, void* user, void*) {
-        auto& s = *static_cast<Session*>(user);
-        auto& f = s.receive_flow(id);
-        if (len) f.received.append(reinterpret_cast<const char*>(data), len);
-        if (flags & NGTCP2_STREAM_DATA_FLAG_FIN) f.fin = true;
-        return 0;
-    }
-
-    static int acked(ngtcp2_conn*, int64_t id, uint64_t offset, uint64_t len, void* user, void*) {
-        auto& q = static_cast<Session*>(user)->flows.at(id)->pending;
-        while (!q.empty() && q.front().end <= offset + len) q.pop_front();
-        return 0;
-    }
-
-    static int stream_reset(ngtcp2_conn*, int64_t id, uint64_t, uint64_t, void* user, void*) {
-        static_cast<Session*>(user)->receive_flow(id).reset = true;
-        return 0;
-    }
-
-    static int stream_closed(ngtcp2_conn*, uint32_t flags, int64_t id, uint64_t, void* user, void*) {
-        auto& s = *static_cast<Session*>(user);
-        auto& f = s.receive_flow(id);
-        if (flags & NGTCP2_STREAM_CLOSE_FLAG_APP_ERROR_CODE_SET) f.reset = true;
-        f.pending.clear();
-        f.retired = true;
-        if (f.accepted) s.retire(id);
-        return 0;
-    }
-
-    static int datagram(ngtcp2_conn*, uint32_t, const uint8_t* data, size_t len, void* user) {
-        auto& q = static_cast<Session*>(user)->datagrams;
-        if (q.size() == 128) q.pop_front();
-        q.emplace_back(reinterpret_cast<const char*>(data), len);
-        return 0;
-    }
-
-    void init(std::string_view alpn, std::optional<EndpointId> pin, Time until,
-              bool server, const Address* target = nullptr) {
-        if (alpn.empty() || alpn.size() > 255 || alpn.contains('\0'))
-            throw Error("ALPN must contain 1 to 255 non-NUL bytes");
-        if (pin && *pin == socket->identity.id) throw Error("cannot connect to self");
-        Packet first;
-        ngtcp2_pkt_hd hd{};
-        if (server) {
-            do {
-                if (!socket->receive(first, until)) throw Timeout("accept timed out");
-            } while (ngtcp2_accept(&hd, first.data, first.size) != 0 || hd.version != NGTCP2_PROTO_VER_V1);
-            if (socket->relay) {
-                if (pin && !(*pin == first.sender)) throw Error("unexpected relay sender");
-                pin = first.sender;
-            } else {
-                remote = first.from;
-            }
-        } else if (target) {
-            remote = NetAddr(*target);
-        }
-        if (socket->relay) {
-            relay_peer = *pin;
-            // ngtcp2 needs a stable path label even when UDP is not in use.
-            remote = NetAddr({socket->local.storage.ss_family == AF_INET ? "127.0.0.1" : "::1", 443});
-        }
-        path.local = socket->local.quic();
-        path.remote = remote.quic();
-
-        ngtcp2_callbacks cb{};
-        cb.client_initial = ngtcp2_crypto_client_initial_cb;
-        cb.recv_client_initial = ngtcp2_crypto_recv_client_initial_cb;
-        cb.recv_crypto_data = ngtcp2_crypto_recv_crypto_data_cb;
-        cb.encrypt = ngtcp2_crypto_encrypt_cb;
-        cb.decrypt = ngtcp2_crypto_decrypt_cb;
-        cb.hp_mask = ngtcp2_crypto_hp_mask_cb;
-        cb.recv_retry = ngtcp2_crypto_recv_retry_cb;
-        cb.rand = random_bytes;
-        cb.update_key = ngtcp2_crypto_update_key_cb;
-        cb.delete_crypto_aead_ctx = ngtcp2_crypto_delete_crypto_aead_ctx_cb;
-        cb.delete_crypto_cipher_ctx = ngtcp2_crypto_delete_crypto_cipher_ctx_cb;
-        cb.version_negotiation = ngtcp2_crypto_version_negotiation_cb;
-        cb.get_new_connection_id2 = new_cid;
-        cb.get_path_challenge_data2 = ngtcp2_crypto_get_path_challenge_data2_cb;
-        cb.recv_stream_data = received;
-        cb.acked_stream_data_offset = acked;
-        cb.stream_reset = stream_reset;
-        cb.stream_close = stream_closed;
-        cb.recv_datagram = datagram;
-
-        ngtcp2_settings settings;
-        ngtcp2_settings_default(&settings);
-        settings.initial_ts = now();
-        settings.max_tx_udp_payload_size = mtu;
-        settings.no_pmtud = 1;
-        ngtcp2_transport_params params;
-        ngtcp2_transport_params_default(&params);
-        params.initial_max_streams_bidi = params.initial_max_streams_uni = 64;
-        params.initial_max_stream_data_bidi_local = window;
-        params.initial_max_stream_data_bidi_remote = window;
-        params.initial_max_stream_data_uni = window;
-        params.initial_max_data = 8 * window;
-        params.max_idle_timeout = 30 * NGTCP2_SECONDS;
-        params.max_datagram_frame_size = mtu;
-        params.active_connection_id_limit = 4;
-        auto scid = random_cid();
-        int rv;
-        if (server) {
-            params.original_dcid = hd.dcid;
-            params.original_dcid_present = 1;
-            rv = ngtcp2_conn_server_new(&conn, &hd.scid, &scid, &path, hd.version,
-                                        &cb, &settings, &params, nullptr, this);
-        } else {
-            auto dcid = random_cid();
-            rv = ngtcp2_conn_client_new(&conn, &dcid, &scid, &path, NGTCP2_PROTO_VER_V1,
-                                        &cb, &settings, &params, nullptr, this);
-        }
-        if (rv) throw Error(ngtcp2_strerror(rv));
-        tls.init(conn, socket->identity, server, alpn, pin);
-        if (server) ingest(first);
-        flush();
-        while (!ngtcp2_conn_get_handshake_completed2(conn)) pump(until);
-        if (!tls.authenticated()) throw Error("incomplete Iroh authentication");
-    }
-
-    void terminate(const ngtcp2_ccerr& reason) noexcept {
-        if (closed || !conn) return;
-        closed = true;
-        socket->active = nullptr;
-        if (!tls.ctx.ptls) return;
-        uint8_t buf[mtu];
-        auto n = ngtcp2_conn_write_connection_close(conn, nullptr, nullptr, buf, mtu, &reason, now());
-        if (n <= 0) return;
-        if (socket->relay) {
-            try { socket->relay->send(relay_peer, buf, size_t(n)); }
-            catch (...) {} // close is best effort, including during destruction
-        } else {
-            sendto(socket->fd, buf, size_t(n), MSG_DONTWAIT, remote.ptr(), remote.len);
-        }
-    }
+    Session(std::shared_ptr<Socket> s, std::shared_ptr<State> c)
+        : socket(std::move(s)), state(std::move(c)) {}
 
     void close(uint64_t code) {
-        ngtcp2_ccerr reason;
-        ngtcp2_ccerr_default(&reason);
-        ngtcp2_ccerr_set_application_error(&reason, code, nullptr, 0);
-        terminate(reason);
+        std::lock_guard guard(socket->mutex);
+        if (state->closed) return;
+        state->closed = true;
+        state->code = code;
+        if (state->conn) picoquic_close(state->conn, code);
+        socket->wake();
     }
 
-    [[noreturn]] void fail(int rv) {
-        if (rv == NGTCP2_ERR_DRAINING || rv == NGTCP2_ERR_IDLE_CLOSE) {
-            closed = true;
-            socket->active = nullptr;
-            throw Closed(ngtcp2_strerror(rv));
-        }
-        ngtcp2_ccerr reason;
-        ngtcp2_ccerr_default(&reason);
-        if (rv == NGTCP2_ERR_CRYPTO)
-            ngtcp2_ccerr_set_tls_alert(&reason, ngtcp2_conn_get_tls_alert2(conn), nullptr, 0);
-        else
-            ngtcp2_ccerr_set_liberr(&reason, rv, nullptr, 0);
-        terminate(reason);
-        if (tls.failure) throw Error(tls.failure);
-        throw Error(std::string(ngtcp2_strerror(rv)) + " (TLS alert " +
-                    std::to_string(ngtcp2_conn_get_tls_alert2(conn)) + ")");
-    }
+    ~Session() { close(0); }
 
-    void ensure_open() const {
-        if (closed) throw Closed("connection closed");
-    }
-
-    void ingest(Packet& p) {
-        if (socket->relay) {
-            if (!(p.sender == relay_peer)) return;
-        } else {
-            auto candidate = path;
-            candidate.remote = p.from.quic();
-            if (!ngtcp2_path_eq(&candidate, &path)) return;
-        }
-        ngtcp2_pkt_info info{};
-        int rv = ngtcp2_conn_read_pkt(conn, &path, &info, p.data, p.size, now());
-        if (rv) fail(rv);
-    }
-
-    void transmit(uint8_t* buf, ngtcp2_ssize n, Time t) {
-        if (n < 0) fail(int(n));
-        if (socket->relay) {
-            socket->relay->send(relay_peer, buf, size_t(n));
-            ngtcp2_conn_update_pkt_tx_time(conn, t);
-            return;
-        }
-        ssize_t sent;
-        do {
-            sent = sendto(socket->fd, buf, size_t(n), 0, remote.ptr(), remote.len);
-        } while (sent < 0 && errno == EINTR);
-        if (sent < 0 && (errno == EHOSTUNREACH || errno == ENETUNREACH))
-            throw Unreachable("unreachable UDP address");
-        if (sent != n) io_error("sendto");
-        ngtcp2_conn_update_pkt_tx_time(conn, t);
-    }
-
-    void flush() {
-        uint8_t buf[mtu];
-        for (;;) {
-            auto t = now();
-            auto n = ngtcp2_conn_write_pkt(conn, nullptr, nullptr, buf, mtu, t);
-            if (!n) return;
-            transmit(buf, n, t);
-        }
-    }
-
-    void pump(Time until) {
-        ensure_open();
-        if (now() >= until) throw Timeout("Iroh operation timed out");
-        Packet p;
-        if (socket->receive(p, std::min(until, ngtcp2_conn_get_expiry2(conn)))) {
-            ingest(p);
-        } else {
-            int rv = ngtcp2_conn_handle_expiry(conn, now());
-            if (rv) fail(rv);
-        }
-        flush();
-    }
-
-    int64_t open(bool uni) {
-        ensure_open();
-        auto until = socket->deadline();
-        int64_t id;
-        for (;;) {
-            int rv = uni ? ngtcp2_conn_open_uni_stream(conn, &id, nullptr)
-                         : ngtcp2_conn_open_bidi_stream(conn, &id, nullptr);
-            if (!rv) break;
-            if (rv != NGTCP2_ERR_STREAM_ID_BLOCKED) fail(rv);
-            pump(until);
-        }
-        flows[id] = std::make_shared<Flow>();
+    uint64_t open(bool uni) {
+        state->check();
+        auto id = picoquic_get_next_local_stream_id(state->conn, uni);
+        if (picoquic_add_to_stream(state->conn, id, nullptr, 0, 0)) throw Error("cannot open stream");
+        state->flows[id] = std::make_shared<Flow>();
         return id;
     }
 
-    int64_t accept(bool uni) {
+    uint64_t accept(Lock& lock, bool uni) {
         auto until = socket->deadline();
-        ensure_open();
-        auto& q = incoming[uni];
-        while (q.empty()) pump(until);
+        auto& q = state->incoming[uni];
+        while (q.empty()) {
+            state->check();
+            socket->wait(lock, until);
+        }
         auto id = q.front();
         q.pop_front();
         return id;
     }
-
-    void write(int64_t id, Flow& f, std::string_view data, bool fin) {
-        ensure_open();
-        if ((id & 2) && !ngtcp2_conn_is_local_stream2(conn, id)) throw Error("receive-only stream");
-        if (f.finished || f.reset || f.retired) throw Error("stream is not writable");
-        auto until = socket->deadline();
-        // ngtcp2 borrows each buffer until acknowledgement or stream close.
-        uint8_t buf[mtu];
-        while (!data.empty() || fin) {
-            size_t len = std::min<size_t>(65536, data.size());
-            const uint8_t* bytes = nullptr;
-            if (len) {
-                f.pending.push_back({f.written + len, std::string(data.substr(0, len))});
-                bytes = reinterpret_cast<const uint8_t*>(f.pending.back().data.data());
-            }
-            size_t pos = 0;
-            for (;;) {
-                if (f.reset || f.retired) throw Error("stream reset");
-                ngtcp2_ssize used = -1;
-                auto t = now();
-                auto n = ngtcp2_conn_write_stream(conn, nullptr, nullptr, buf, mtu, &used,
-                    fin ? NGTCP2_WRITE_STREAM_FLAG_FIN : 0, id, bytes ? bytes + pos : nullptr, len - pos, t);
-                if (!n || n == NGTCP2_ERR_STREAM_DATA_BLOCKED) {
-                    try {
-                        pump(until);
-                    } catch (...) {
-                        // A partial write cannot be safely retried from byte zero.
-                        close(1);
-                        throw;
-                    }
-                    continue;
-                }
-                transmit(buf, n, t);
-                if (used >= 0) {
-                    pos += size_t(used);
-                    f.written += uint64_t(used);
-                    if (pos == len) break;
-                }
-            }
-            if (fin) { f.finished = true; break; }
-            data.remove_prefix(len);
-        }
-    }
-
-    void send_datagram(std::string_view data) {
-        ensure_open();
-        auto params = ngtcp2_conn_get_remote_transport_params2(conn);
-        if (data.size() > 1150 || data.size() + 3 > params->max_datagram_frame_size)
-            throw Error("datagram unsupported or too large");
-        auto until = socket->deadline();
-        uint8_t buf[mtu];
-        int accepted = 0;
-        while (!accepted) {
-            auto t = now();
-            auto n = ngtcp2_conn_write_datagram(conn, nullptr, nullptr, buf, mtu, &accepted, 0, 0,
-                reinterpret_cast<const uint8_t*>(data.data()), data.size(), t);
-            if (n) transmit(buf, n, t);
-            else pump(until);
-        }
-    }
 };
 
-} // namespace iroh::detail
+}
 
 namespace iroh {
 
@@ -509,13 +462,16 @@ Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
 EndpointId Endpoint::id() const { return socket_->identity.id; }
 Address Endpoint::local_addr() const { return socket_->address; }
 EndpointAddr Endpoint::addr() const {
+    std::lock_guard guard(socket_->mutex);
     if (socket_->relay) return {id(), {}, {socket_->relay->url()}};
     return {id(), {local_addr()}, {}};
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
-    if (socket_->active) throw Error("endpoint already in use");
+    std::lock_guard guard(socket_->mutex);
+    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
+    socket_->wake();
 }
 
 void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl) const {
@@ -523,104 +479,240 @@ void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uin
 }
 
 void Endpoint::use_direct() {
-    if (socket_->active) throw Error("endpoint already in use");
+    std::lock_guard guard(socket_->mutex);
+    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay.reset();
+    socket_->wake();
 }
 
 void Endpoint::set_timeout(uint32_t milliseconds) {
     if (!milliseconds) throw Error("timeout must be positive");
+    std::lock_guard guard(socket_->mutex);
     socket_->timeout = milliseconds;
 }
 
+void Endpoint::listen(const std::vector<std::string>& alpns) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->listen(alpns, std::nullopt);
+}
+
 Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> peer) {
-    auto s = std::make_shared<detail::Session>(socket_);
-    s->init(alpn, peer, socket_->deadline(), true);
-    return Connection(s);
+    {
+        std::lock_guard guard(socket_->mutex);
+        socket_->listen({std::string(alpn)}, peer);
+    }
+    auto c = accept();
+    if (c.alpn() != alpn) throw Error("ALPN mismatch");
+    if (peer && !(c.remote_id() == *peer)) throw Error("peer endpoint ID mismatch");
+    return c;
+}
+
+Connection Endpoint::accept() {
+    auto& sock = *socket_;
+    detail::Lock lock(sock.mutex);
+    if (sock.protocols.empty()) throw Error("call listen before accepting connections");
+    auto until = sock.deadline();
+    while (sock.pending.empty()) sock.wait(lock, until);
+    auto s = sock.pending.front();
+    sock.pending.pop_front();
+    s->check();
+    return Connection(std::make_shared<detail::Session>(socket_, s));
 }
 
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
-    if (socket_->relay) {
-        auto s = std::make_shared<detail::Session>(socket_);
-        s->init(alpn, remote.id, socket_->deadline(), false);
-        return Connection(s);
-    }
-    auto matches = [&](const Address& a) {
-        return a.port && a.ip.contains(':') == (socket_->local.storage.ss_family == AF_INET6);
-    };
-    size_t remaining = std::count_if(remote.addresses.begin(), remote.addresses.end(), matches);
-    auto deadline = socket_->deadline();
-    for (const auto& target : remote.addresses) {
-        if (!matches(target)) continue;
-        auto start = detail::now();
-        if (start >= deadline) throw Timeout("dial timed out");
-        auto until = start + (deadline - start) / remaining;
-        --remaining;
-        try {
-            auto s = std::make_shared<detail::Session>(socket_);
-            s->init(alpn, remote.id, until, false, &target);
-            return Connection(s);
-        } catch (const Timeout&) {
-            if (!remaining) throw;
-        } catch (const detail::Unreachable&) {
-            if (!remaining) throw;
+    detail::validate_alpn(alpn);
+    if (remote.id == id()) throw Error("cannot connect to self");
+    auto& sock = *socket_;
+    detail::Lock lock(sock.mutex);
+    sock.check();
+    std::vector<detail::NetAddr> targets;
+    if (sock.relay) {
+        targets.push_back(sock.label(remote.id));
+    } else {
+        for (auto& a : remote.addresses) {
+            if (!a.port || a.ip.contains(':') != (sock.local.storage.ss_family == AF_INET6)) continue;
+            detail::NetAddr target(a);
+            if (!sock.synthetic(target.ptr())) targets.push_back(target);
         }
     }
-    throw Error("no direct address for this socket family");
+    if (targets.empty()) throw Error("no direct address for this socket family");
+    auto deadline = sock.deadline();
+    auto remaining = targets.size();
+    for (auto& target : targets) {
+        auto start = detail::Clock::now();
+        auto until = start + (deadline - start) / int64_t(remaining--);
+        auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
+                                    target.ptr(), picoquic_current_time(), 1, nullptr, std::string(alpn).c_str(), 1);
+        if (!c) throw Error("cannot allocate QUIC connection");
+        auto s = sock.state(c);
+        s->auth.expected = remote.id;
+        s->alpn = std::string(alpn);
+        picoquic_set_local_addr(c, sock.local.ptr());
+        try {
+            if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
+            sock.wake();
+            while (!s->ready) {
+                s->check();
+                sock.wait(lock, until);
+            }
+            s->check();
+            return Connection(std::make_shared<detail::Session>(socket_, s));
+        } catch (const Timeout&) {
+            if (s->conn) picoquic_delete_cnx(s->conn);
+            if (!remaining) throw;
+        } catch (...) {
+            if (s->conn && !s->closed) picoquic_close(s->conn, 1);
+            sock.wake();
+            throw;
+        }
+    }
+    throw Timeout("dial timed out");
 }
 
 Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std::move(session)) {}
-EndpointId Connection::remote_id() const { return session_->tls.peer; }
-std::string Connection::alpn() const { return session_->tls.alpn; }
-bool Connection::hybrid_key_exchange() const {
-    return ptls_get_negotiated_group(session_->tls.ctx.ptls) == PTLS_GROUP_X25519MLKEM768;
-}
-Stream Connection::open_bi() { return Stream(session_, session_->open(false)); }
-Stream Connection::open_uni() { return Stream(session_, session_->open(true)); }
-Stream Connection::accept_bi() { return Stream(session_, session_->accept(false)); }
-Stream Connection::accept_uni() { return Stream(session_, session_->accept(true)); }
+EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
+std::string Connection::alpn() const { return session_->state->alpn; }
+bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
 
-void Connection::send_datagram(std::string_view data) { session_->send_datagram(data); }
+Stream Connection::open_bi() {
+    std::lock_guard guard(session_->socket->mutex);
+    return Stream(session_, session_->open(false));
+}
+Stream Connection::open_uni() {
+    std::lock_guard guard(session_->socket->mutex);
+    return Stream(session_, session_->open(true));
+}
+Stream Connection::accept_bi() {
+    detail::Lock lock(session_->socket->mutex);
+    return Stream(session_, session_->accept(lock, false));
+}
+Stream Connection::accept_uni() {
+    detail::Lock lock(session_->socket->mutex);
+    return Stream(session_, session_->accept(lock, true));
+}
+
+void Connection::send_datagram(std::string_view data) {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    auto params = picoquic_get_transport_parameters(s.conn, 0);
+    if (data.size() > 1150 || data.size() + 3 > params->max_datagram_frame_size)
+        throw Error("datagram unsupported or too large");
+    if (picoquic_queue_datagram_frame(s.conn, data.size(), reinterpret_cast<const uint8_t*>(data.data())))
+        throw Error("cannot enqueue QUIC datagram");
+    session_->socket->wake();
+}
+
 std::string Connection::read_datagram() {
-    auto until = session_->socket->deadline();
-    auto& q = session_->datagrams;
-    while (q.empty()) session_->pump(until);
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto until = sock.deadline();
+    auto& q = session_->state->datagrams;
+    while (q.empty()) {
+        session_->state->check();
+        sock.wait(lock, until);
+    }
     auto data = std::move(q.front());
     q.pop_front();
     return data;
 }
 
 void Connection::wait_closed() {
-    auto until = session_->socket->deadline();
-    try {
-        while (!session_->closed) session_->pump(until);
-    } catch (const Closed&) {}
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto until = sock.deadline();
+    while (!session_->state->closed) sock.wait(lock, until);
+}
+
+bool Connection::is_closed() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->closed;
+}
+
+uint64_t Connection::close_code() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->code;
 }
 
 void Connection::close(uint64_t code) { session_->close(code); }
 
 Stream::Stream(std::shared_ptr<detail::Session> session, int64_t id)
-    : session_(std::move(session)), flow_(session_->flows.at(id)), id_(id) {
+    : session_(std::move(session)), flow_(session_->state->flows.at(id)), id_(id) {
     flow_->accepted = true;
-    if (flow_->retired) session_->retire(id);
+    session_->state->retire(id, *flow_);
 }
 
-void Stream::write_all(std::string_view data) { session_->write(id_, *flow_, data, false); }
-void Stream::finish() { session_->write(id_, *flow_, {}, true); }
+void Stream::write_all(std::string_view data) {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    if ((id_ & 2) && !s.local(id_)) throw Error("receive-only stream");
+    auto until = sock.deadline();
+    do {
+        s.check();
+        if (flow_->finished || flow_->stopped) throw Error("stream is not writable");
+        if (s.conn->nb_bytes_queued > picoquic_get_data_sent(s.conn) + detail::window) {
+            sock.wait(lock, until);
+            continue;
+        }
+        size_t len = std::min<size_t>(65536, data.size());
+        if (len && picoquic_add_to_stream(s.conn, id_, reinterpret_cast<const uint8_t*>(data.data()), len, 0))
+            throw Error("stream write failed");
+        data.remove_prefix(len);
+        sock.wake();
+    } while (!data.empty());
+}
+
+void Stream::finish() {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    if ((id_ & 2) && !s.local(id_)) throw Error("receive-only stream");
+    if (flow_->finished || picoquic_add_to_stream(s.conn, id_, nullptr, 0, 1))
+        throw Error("stream is not writable");
+    flow_->finished = true;
+    s.retire(id_, *flow_);
+    session_->socket->wake();
+}
+
+void Stream::reset(uint64_t code) {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    if ((id_ & 2) && !s.local(id_)) throw Error("receive-only stream");
+    if (picoquic_reset_stream(s.conn, id_, code)) throw Error("cannot reset stream");
+    flow_->finished = true;
+    s.retire(id_, *flow_);
+    session_->socket->wake();
+}
+
+void Stream::stop(uint64_t code) {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    if ((id_ & 2) && s.local(id_)) throw Error("send-only stream");
+    if (picoquic_stop_sending(s.conn, id_, code)) throw Error("cannot stop stream");
+    session_->socket->wake();
+}
 
 std::string Stream::read(size_t max_bytes) {
-    auto& s = *session_;
     if (!max_bytes) throw Error("read size must be positive");
-    if ((id_ & 2) && ngtcp2_conn_is_local_stream2(s.conn, id_)) throw Error("send-only stream");
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    if ((id_ & 2) && s.local(id_)) throw Error("send-only stream");
     auto& f = *flow_;
-    auto until = s.socket->deadline();
-    while (f.received.empty() && !f.fin && !f.reset) s.pump(until);
+    auto until = sock.deadline();
+    while (f.received.empty() && !f.fin && !f.reset) {
+        s.check();
+        sock.wait(lock, until);
+    }
     if (f.reset) throw Error("stream reset");
     auto data = f.received.substr(0, max_bytes);
     f.received.erase(0, data.size());
-    if (!data.empty() && !s.closed) {
-        ngtcp2_conn_extend_max_stream_offset(s.conn, id_, data.size());
-        ngtcp2_conn_extend_max_offset(s.conn, data.size());
-        s.flush();
+    if (!f.fin && !s.closed) {
+        picoquic_open_flow_control(s.conn, id_, detail::window - f.received.size());
+        sock.wake();
     }
     return data;
 }

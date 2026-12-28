@@ -1,8 +1,8 @@
 #pragma once
 #include "iroh.hpp"
-#include <ngtcp2/ngtcp2_crypto.h>
-#include <ngtcp2/ngtcp2_crypto_picotls.h>
+#include <picotls.h>
 #include <picotls/minicrypto.h>
+#include <picoquic.h>
 
 namespace iroh::detail {
 
@@ -15,29 +15,17 @@ struct Identity {
     uint8_t secret[64]{};
 };
 
-struct Tls {
-    Tls() = default;
-    ~Tls();
-    Tls(const Tls&) = delete;
-
-    void init(ngtcp2_conn* conn, Identity& local, bool server, std::string_view protocol,
-              std::optional<EndpointId> pin);
-    bool authenticated() const;
-
-    ngtcp2_conn* quic = nullptr;
-    ngtcp2_crypto_conn_ref ref{};
-    ngtcp2_crypto_picotls_ctx ctx{};
-    ptls_context_t config{};
-    ptls_raw_extension_t extensions[3]{};
-    ptls_iovec_t cert{}, protocol{};
-    uint8_t spki[44]{};
+struct Auth {
     Identity* identity = nullptr;
-    std::string alpn;
     EndpointId peer;
     std::optional<EndpointId> expected;
     bool verified = false;
     bool signed_local = false;
     const char* failure = nullptr;
 };
+
+Auth& auth_for(picoquic_cnx_t* conn);
+void configure_tls(picoquic_quic_t* quic, Identity& identity);
+ptls_t* tls_handle(picoquic_cnx_t* conn);
 
 }

@@ -19,7 +19,7 @@
 
 namespace iroh::detail {
 namespace {
-constexpr uint64_t ms = NGTCP2_MILLISECONDS;
+constexpr uint64_t ms = 1000000;
 constexpr size_t frame_limit = 1024 * 1024;
 
 void check(int code) {
@@ -196,7 +196,7 @@ struct Https {
 
     bool fill(size_t size, uint64_t until) {
         while (input.size() < size) {
-            if (now() >= until) return false;
+            if (until && now() >= until) return false;
             uint8_t buf[16384];
             int rv = mbedtls_ssl_read(&tls, buf, sizeof(buf));
             if (rv > 0) input.append(reinterpret_cast<char*>(buf), size_t(rv));
@@ -332,7 +332,7 @@ struct Relay::Impl : Https {
 
     // Preserve partial messages across QUIC timer expirations.
     bool message(std::string& out, uint64_t until) {
-        while (now() < until && fill(2, until)) {
+        while ((!until || now() < until) && fill(2, until)) {
             uint8_t op = input[0] & 15;
             bool fin = input[0] & 128;
             size_t len = uint8_t(input[1]), offset = 2;
@@ -395,7 +395,20 @@ Relay::Relay(Identity& identity, const std::string& url, const std::string& ca, 
     impl_->authenticate(identity, until);
 }
 
-Relay::~Relay() = default;
+Relay::~Relay() {
+    // Let the relay consume the final QUIC close before the TCP socket
+    // disappears. Closing with unread records can otherwise send a reset.
+    try {
+        impl_->timeout = 100 * ms;
+        impl_->frame(std::string_view("\x03\xe8", 2), 8);
+        mbedtls_ssl_close_notify(&impl_->tls);
+        shutdown(impl_->fd, SHUT_WR);
+        auto until = now() + 150 * ms;
+        char buffer[4096];
+        while (ready(impl_->fd, POLLIN, until) && recv(impl_->fd, buffer, sizeof(buffer), 0) > 0) {}
+    } catch (...) {}
+}
+int Relay::fd() const { return impl_->fd; }
 const std::string& Relay::url() const { return impl_->url.canonical; }
 
 void Relay::send(const EndpointId& dst, const uint8_t* data, size_t size) {

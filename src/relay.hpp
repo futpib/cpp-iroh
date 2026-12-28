@@ -8,6 +8,7 @@ class Relay {
 public:
     Relay(Identity& identity, const std::string& url, const std::string& ca, uint32_t timeout);
     ~Relay();
+    int fd() const;
     const std::string& url() const;
     void send(const EndpointId& dst, const uint8_t* data, size_t size);
     bool receive(EndpointId& src, uint8_t* data, size_t& len, uint64_t until);

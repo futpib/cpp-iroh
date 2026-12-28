@@ -14,7 +14,7 @@ fetch() {
     fi
     git -C "$name" diff --quiet HEAD -- || { echo "Modified dependency $name" >&2; exit 1; }
 }
-fetch ngtcp2 ngtcp2/ngtcp2 5fcdec946ee8d1dcf1ebb55cb71ae6d228e28d5e # 1.27.1
+fetch picoquic private-octopus/picoquic 88da9a44ac6ca7137d7ba88ee6e0b8604f3eed26
 fetch picotls h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce
 fetch mlkem pq-code-package/mlkem-native 4d69d6b0358e678e3a694ea1bb8404a41770f68e # picotls submodule
 fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.23
@@ -22,16 +22,10 @@ fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.2
 fetch blake3 BLAKE3-team/BLAKE3 8b829b697fa4cfe35de35e9aa8c20b56266cb091 # 1.8.3
 fetch mbedtls Mbed-TLS/mbedtls 82e69999f91126589a28b70dd75b69fbcabe2711 # 3.6.8
 
-mkdir -p generated/ngtcp2
-sed -e 's/@PACKAGE_VERSION@/1.27.1/g' -e 's/@PACKAGE_VERSION_NUM@/0x011b01/g' \
-    ngtcp2/lib/includes/ngtcp2/version.h.in > generated/ngtcp2/version.h
-
-# Use picotls's bundled C provider throughout ngtcp2, including Initial
-# packet protection. Its ECB implementation doesn't need an IV callback.
-sed -e 's|picotls/openssl.h|picotls/minicrypto.h|' \
-    -e 's/ptls_openssl_/ptls_minicrypto_/g' \
-    -e 's/ptls_cipher_init(actx, NULL);/if (actx->do_init) ptls_cipher_init(actx, NULL);/' \
-    ngtcp2/crypto/picotls/picotls.c > generated/ngtcp2_picotls.c
+mkdir -p generated
+mkdir -p quic
+cp picoquic/picoquic/*.[ch] quic/
+patch --silent -d quic -p1 < ../tools/picoquic.patch
 
 # FTLC 0.4.25 otherwise skips the indirect exchange callback when it
 # sees differently qualified versions of this self-referential type.
@@ -41,14 +35,19 @@ sed 's/const struct st_ptls_key_exchange_algorithm_t/struct st_ptls_key_exchange
 mkdir -p objects
 cd objects
 rm -f ./*.o
-compile=("${FTLC:-ftlc}" -c -include "$PWD/../../src/dependency-warnings.h")
-n=../ngtcp2
+compile=(bash "$PWD/../../tools/compile.sh" -include "$PWD/../../src/dependency-warnings.h")
+q=../quic
 p=../picotls
 c=$p/deps/cifra/src
 s=../sodium/src/libsodium
-"${compile[@]}" -I../generated -I"$n/lib/includes" -I"$n/lib" -I"$n/crypto/includes" -I"$n/crypto" \
-    -I"$p/include" -DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_UNISTD_H \
-    -DPTLS_OPENSSL_HAVE_CHACHA20_POLY1305 "$n"/lib/*.c "$n/crypto/shared.c" ../generated/ngtcp2_picotls.c
+"${compile[@]}" -I../generated -I"$p/include" -I"$q" -D_GNU_SOURCE \
+    -DPTLS_WITHOUT_OPENSSL -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 \
+    "$q"/{bbr,bbr1,bytestream,cc_common,cubic,c4,ech,error_names,fastcc,frames,frame_names,intformat}.c \
+    "$q"/{logger,logwriter,loss_recovery,newreno,pacing,packet,packet_names,paths,performance_log,picohash}.c \
+    "$q"/{picoquic_lb,picoquic_ptls_minicrypto,picosocks,picorbtree,picosplay,port_blocking,prague,qmux,quicctx}.c \
+    "$q"/{register_all_cc_algorithms,sacks,scone,sender,siphash,spinbit,streams,ticket_store,timing}.c \
+    "$q"/{token_store,tls_api,tp_names,transport,unified_log,util}.c
+mv transport.o quic_transport.o
 "${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
     "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
@@ -70,7 +69,7 @@ mkdir -p mbed
 )
 {
     cat ../blake3/LICENSE_CC0 ../mbedtls/LICENSE
-    cat "$n/COPYING" ../sodium/LICENSE
+    cat ../picoquic/LICENSE ../sodium/LICENSE
     head -n 21 "$p/lib/picotls.c"
     cat "$p/deps/cifra/COPYING" ../mlkem/LICENSE
 } > ../NOTICES

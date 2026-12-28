@@ -1,0 +1,130 @@
+--- a/picoquic_crypto_provider_api.h
++++ b/picoquic_crypto_provider_api.h
+@@ -109,7 +109,7 @@
+         ptls_t* tls;
+         picoquic_cnx_t* cnx;
+         int client_mode;
+-        ptls_raw_extension_t ext[2];
++        ptls_raw_extension_t ext[3];
+         ptls_iovec_t retry_configs;
+         ptls_handshake_properties_t handshake_properties;
+         ptls_iovec_t* alpn_vec;
+--- a/picoquic_internal.h
++++ b/picoquic_internal.h
+@@ -532,7 +532,7 @@
+
+ typedef struct st_picoquic_quic_t {
+     void* tls_master_ctx;
+-    const struct st_ptls_key_exchange_algorithm_t* key_exchange_selected[2]; /* for picoquic_set_key_exchange */
++    struct st_ptls_key_exchange_algorithm_t* key_exchange_selected[2]; /* for picoquic_set_key_exchange */
+     picoquic_stream_data_cb_fn default_callback_fn;
+     void* default_callback_ctx;
+     struct st_picomask_ctx_t* picomask_ctx;
+--- a/picoquic_ptls_minicrypto.c
++++ b/picoquic_ptls_minicrypto.c
+@@ -34,14 +34,6 @@
+ #include <aegis.h>
+ #endif
+
+-static int set_minicrypto_private_key_from_key_file(char const* keypem, ptls_context_t* ctx)
+-{
+-    return ptls_minicrypto_load_private_key(ctx, keypem);
+-}
+-
+-picoquic_set_private_key_from_file_t picoquic_minicrypto_set_key_fn =
+-                                         set_minicrypto_private_key_from_key_file;
+-
+ void picoquic_clear_minicrypto(void)
+ {
+     /* Nothing for now */
+@@ -73,13 +65,13 @@
+         picoquic_register_ciphersuite(&ptls_minicrypto_aegis256sha512);
+         picoquic_register_ciphersuite(&ptls_minicrypto_aegis128lsha256);
+ #endif
+-        picoquic_register_key_exchange_algorithm(&ptls_minicrypto_secp256r1);
++        picoquic_register_key_exchange_algorithm(&ptls_minicrypto_x25519mlkem768);
+         picoquic_register_key_exchange_algorithm(&ptls_minicrypto_x25519);
+
+         picoquic_register_crypto_random_provider_fn(ptls_minicrypto_random_bytes);
+
+         picoquic_register_tls_key_provider_fn(
+-            set_minicrypto_private_key_from_key_file,
++            NULL,
+             NULL, NULL, NULL);
+ #if 0
+         picoquic_register_verify_certificate_fn(picoquic_openssl_get_certificate_verifier,
+--- a/tls_api.c
++++ b/tls_api.c
+@@ -1048,10 +1048,10 @@
+  * that it cannot be broken.
+  */
+
+-static uint64_t public_random_seed[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+-static int public_random_index = 0;
++static PTLS_THREADLOCAL uint64_t public_random_seed[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
++static PTLS_THREADLOCAL int public_random_index = 0;
+ static const uint64_t public_random_multiplier = 1181783497276652981ull;
+-static uint64_t public_random_obfuscator = 0x5555555555555555ull;
++static PTLS_THREADLOCAL uint64_t public_random_obfuscator = 0x5555555555555555ull;
+
+ static uint64_t picoquic_public_random_step(void)
+ {
+@@ -1158,7 +1158,7 @@
+  * if the stack can process the extension, false (0) otherwise.
+  */
+
+-int picoquic_tls_collect_extensions_cb(ptls_t* UNUSED(tls), struct st_ptls_handshake_properties_t* UNUSED(properties), uint16_t UNUSED(type))
++int picoquic_tls_collect_extensions_cb(ptls_t* UNUSED(tls), struct st_ptls_handshake_properties_t* UNUSED(properties), uint16_t type)
+ {
+ #ifdef _WINDOWS
+     UNREFERENCED_PARAMETER(tls);
+@@ -1169,7 +1169,7 @@
+     picoquic_tls_ctx_t* ctx =
+         (picoquic_tls_ctx_t*)((char*)properties - offsetof(struct st_picoquic_tls_ctx_t, handshake_properties));
+
+-    return picoquic_tls_get_quic_extension_id(ctx->cnx);
++    return type == 19 || type == picoquic_tls_get_quic_extension_id(ctx->cnx);
+ }
+
+ void picoquic_tls_set_extensions(picoquic_cnx_t* cnx, picoquic_tls_ctx_t* tls_ctx)
+@@ -1186,9 +1186,12 @@
+         tls_ctx->ext[0].type = picoquic_tls_get_quic_extension_id(cnx);
+         tls_ctx->ext[0].data.base = tls_ctx->ext_data;
+         tls_ctx->ext[0].data.len = consumed;
+-        tls_ctx->ext[1].type = 0xFFFF;
+-        tls_ctx->ext[1].data.base = NULL;
+-        tls_ctx->ext[1].data.len = 0;
++        /* RFC 7250 client_certificate_type, complementing picotls's server half. */
++        static uint8_t raw_key[] = {1, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY};
++        tls_ctx->ext[1].type = 19;
++        tls_ctx->ext[1].data = tls_ctx->client_mode ?
++            ptls_iovec_init(raw_key, 2) : ptls_iovec_init(raw_key + 1, 1);
++        tls_ctx->ext[2].type = 0xFFFF;
+     } else {
+         tls_ctx->ext[0].type = 0xFFFF;
+         tls_ctx->ext[0].data.base = NULL;
+@@ -1214,7 +1217,15 @@
+     /* Find the context from the TLS context */
+     picoquic_tls_ctx_t* ctx = (picoquic_tls_ctx_t*)((char*)properties - offsetof(struct st_picoquic_tls_ctx_t, handshake_properties));
+
++    int raw_key = 0;
+     for (int i_slot = 0; slots[i_slot].type != 0xFFFF; i_slot++) {
++        if (slots[i_slot].type == 19) {
++            ptls_iovec_t data = slots[i_slot].data;
++            raw_key = ctx->client_mode ?
++                data.len == 1 && data.base[0] == PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY :
++                data.len >= 2 && data.base[0] == data.len - 1 &&
++                memchr(data.base + 1, PTLS_CERTIFICATE_TYPE_RAW_PUBLIC_KEY, data.len - 1) != NULL;
++        }
+         if (slots[i_slot].type == picoquic_tls_get_quic_extension_id(ctx->cnx)) {
+             /* Retrieve the transport parameters */
+             ret = picoquic_receive_transport_extensions(ctx->cnx, (ctx->client_mode) ? 1 : 0,
+@@ -1226,7 +1237,7 @@
+         }
+     }
+
+-    return ret;
++    return raw_key ? ret : PTLS_ALERT_UNSUPPORTED_CERTIFICATE;
+ }
+
+ /*

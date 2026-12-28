@@ -4,14 +4,14 @@ A C++23 library for communicating with Rust Iroh endpoints. FTLC builds the enti
 
 ## Use from another FTLC project
 
-On x86-64 Linux, install FTLC, Git, GNU Make, Bash, sed and binutils. The first build fetches pinned sources into `build/`. The archive uses FTLC's object format, so use the same FTLC version to build and consume it. Tested with 0.4.25.
+On x86-64 Linux, install FTLC, Git, GNU Make, Bash, sed, patch and binutils. The first build fetches pinned sources into `build/`. The archive uses FTLC's object format, so use the same FTLC version to build and consume it. Tested with 0.4.25.
 
 ```sh
 make -C ~/code/cpp-iroh install
 ftlc -std=c++23 -I"$HOME/.local/include" main.cpp -L"$HOME/.local/lib" -liroh -o app
 ```
 
-To use a checkout directly, run `make` and point the include and library paths at `include/` and `build/`. No dependency headers or extra link flags are needed. Rebuild after changing compiler versions.
+To use a checkout directly, run `make` and point the include and library paths at `include/` and `build/`. The archive contains preprocessed sources so the installed library works even if the build tree is removed. No dependency headers or extra link flags are needed. Rebuild after changing compiler versions.
 
 ```cpp
 #include <iroh.hpp>
@@ -30,6 +30,19 @@ std::string echo(const std::string& ticket, std::string_view request) {
 
 Run `build/echo` in one terminal. Pass the printed ticket to `build/echo TICKET hello` in a second terminal within 60 seconds. See [examples/echo.cpp](examples/echo.cpp) for both sides and [iroh.hpp](include/iroh.hpp) for the complete public API.
 
+## Serving several peers
+
+Call `listen` before advertising a ticket. The worker keeps processing QUIC traffic for all connections, including while an application thread blocks in `accept` or reads a different stream.
+
+```cpp
+iroh::Endpoint ep({"127.0.0.1", 0});
+ep.listen({"example/1", "example/2"});
+auto first = ep.accept();
+auto second = ep.accept();
+```
+
+Dispatch each connection to an application thread or handle them sequentially. `connection.alpn()` identifies the negotiated protocol. The single-protocol convenience overload `accept(alpn, expected_id)` configures the listener before waiting. Use a consistent listener configuration while accepting concurrently. Each call times out independently. See [the concurrency test](tests/concurrency.cpp) for a runnable example.
+
 ## Finding an endpoint by ID
 
 ```cpp
@@ -46,16 +59,16 @@ Nothing is published automatically. Calling `ep.publish(directory, ep.addr())` e
 
 Call `ep.use_relay("https://relay.example.org/")` on both endpoints before dialing or accepting. The relay must support `iroh-relay-v3`. This opens a TLS-verified WebSocket, signs the URL-bound challenge and advertises a relay-only ticket. The endpoints still authenticate each other over QUIC. Pass a PEM bundle or DER certificate file as the second argument to use private roots. The default CA file is `/etc/ssl/certs/ca-certificates.crt`.
 
-Relay selection is explicit. Configure a trusted URL for the recipient's home relay. The library never connects to arbitrary URLs from a parsed ticket. Call `ep.use_direct()` between connections to return to UDP. There is no automatic reconnect or background keepalive. Re-register after a lost relay connection.
+Relay selection is explicit. Configure a trusted URL for the recipient's home relay. The library never connects to arbitrary URLs from a parsed ticket. Call `ep.use_direct()` between connections to return to UDP. There is no automatic reconnect. Re-register after a lost relay connection.
 
 ## Behavior and limits
 
 - Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing shares the timeout across matching addresses and retries unreachable or silent addresses. Authentication errors stop the dial.
 - TLS 1.3 uses Ed25519 raw public keys for both peers. Connections prefer X25519MLKEM768 and fall back to X25519 for classical peers. Inspect the negotiated result with `connection.hybrid_key_exchange()`. Pass an optional 32-byte seed to keep the same identity across runs. The dialer pins the endpoint ID. The listener can pass an expected ID to `accept` or authorize the verified `remote_id()` before handling data. Exchange tickets using a trusted channel.
 - Choose the same ALPN on both sides (1–255 bytes, no NUL). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
-- Synchronous single-threaded API, one active connection per endpoint. Handles share state. Keep driving reads, writes or `wait_closed()` to process retransmissions and ACKs. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
+- Blocking API with one network worker per endpoint. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
-- This is an experimental transport subset. No automatic publishing, NAT hole punching, automatic path upgrades, multipath, session resumption, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
+- This is an experimental transport subset. No automatic publishing, NAT hole punching, automatic path upgrades, session resumption, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
 
 ## Verification
 
@@ -63,4 +76,4 @@ Relay selection is explicit. Configure a trusted URL for the recipient's home re
 
 To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
 
-The [dependency build](tools/deps.sh) selects ngtcp2, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts ngtcp2's picotls provider and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.
+The [dependency build](tools/deps.sh) selects picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts picoquic for mutual raw public keys and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.

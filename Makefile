@@ -1,7 +1,7 @@
 FTLC ?= ftlc
 PREFIX ?= $(HOME)/.local
 INCLUDES = -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -Isrc -Ibuild/mbedtls/include -Ibuild/blake3/c \
-           -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/ngtcp2/lib/includes -Ibuild/ngtcp2/crypto/includes \
+           -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/quic \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23
 OBJECTS = build/tls.o build/transport.o build/address.o build/relay.o build/discovery.o
@@ -9,12 +9,12 @@ OBJECTS = build/tls.o build/transport.o build/address.o build/relay.o build/disc
 .PHONY: all check test reference install clean
 all: build/libiroh.a build/echo
 
-build/.deps: tools/deps.sh src/mbed_config.h src/dependency-warnings.h
+build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch src/mbed_config.h src/dependency-warnings.h
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
-build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/discovery.hpp build/.deps
-	$(FTLC) $(FLAGS) $(INCLUDES) -include src/dependency-warnings.h -c $< -o $@
+build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/discovery.hpp src/net.hpp build/.deps
+	FTLC="$(FTLC)" bash tools/compile.sh $(FLAGS) $(INCLUDES) -include src/dependency-warnings.h $< -o $@
 
 build/libiroh.a: $(OBJECTS) build/.deps
 	rm -f $@
@@ -26,8 +26,9 @@ build/echo: examples/echo.cpp build/libiroh.a
 build/%: tests/%.cpp build/libiroh.a
 	$(FTLC) $(FLAGS) -Iinclude $< -Lbuild -liroh -o $@
 
-check: build/unit
+check: build/unit build/concurrency
 	./build/unit
+	./build/concurrency
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
