@@ -3,18 +3,18 @@ PREFIX ?= $(HOME)/.local
 INCLUDES = -Iinclude -Isrc -Ibuild/mbedtls/include -Ibuild/blake3/c \
            -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/ngtcp2/lib/includes -Ibuild/ngtcp2/crypto/includes \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
-FLAGS = -Wall -Wno-padding -std=c++23
+FLAGS = -Wall -Wextra -Werror -std=c++23
 OBJECTS = build/tls.o build/transport.o build/address.o build/relay.o build/discovery.o
 
 .PHONY: all check test reference install clean
 all: build/libiroh.a build/echo
 
-build/.deps: tools/deps.sh src/mbed_config.h
+build/.deps: tools/deps.sh src/mbed_config.h src/dependency-warnings.h
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
 build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/discovery.hpp build/.deps
-	$(FTLC) $(FLAGS) $(INCLUDES) -c $< -o $@
+	$(FTLC) $(FLAGS) $(INCLUDES) -include src/dependency-warnings.h -c $< -o $@
 
 build/libiroh.a: $(OBJECTS) build/.deps
 	rm -f $@
@@ -32,7 +32,8 @@ check: build/unit
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
 
-test: check build/peer build/discovery reference
+test: check build/echo build/peer build/discovery reference
+	FTLC="$(FTLC)" python3 tests/consumer.py
 	python3 tests/interop.py
 	python3 tests/discovery.py
 

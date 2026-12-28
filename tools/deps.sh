@@ -40,30 +40,30 @@ sed 's/const struct st_ptls_key_exchange_algorithm_t/struct st_ptls_key_exchange
 mkdir -p objects
 cd objects
 rm -f ./*.o
-cc=${FTLC:-ftlc}
+compile=("${FTLC:-ftlc}" -c -include "$PWD/../../src/dependency-warnings.h")
 n=../ngtcp2
 p=../picotls
 c=$p/deps/cifra/src
 s=../sodium/src/libsodium
-"$cc" -c -I../generated -I"$n/lib/includes" -I"$n/lib" -I"$n/crypto/includes" -I"$n/crypto" \
+"${compile[@]}" -I../generated -I"$n/lib/includes" -I"$n/lib" -I"$n/crypto/includes" -I"$n/crypto" \
     -I"$p/include" -DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_UNISTD_H \
     -DPTLS_OPENSSL_HAVE_CHACHA20_POLY1305 "$n"/lib/*.c "$n/crypto/shared.c" ../generated/ngtcp2_picotls.c
-"$cc" -c -I../generated -I"$p/include" -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
+"${compile[@]}" -I../generated -I"$p/include" -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
     "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
-"$cc" -c -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
-"$cc" -c -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
+"${compile[@]}" -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
+"${compile[@]}" -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
     "$s"/crypto_sign/ed25519/ref10/{keypair,open,sign}.c "$s/crypto_core/ed25519/ref10/ed25519_ref10.c" \
     "$s/crypto_hash/sha512/cp/hash_sha512_cp.c" "$s/crypto_core/ed25519/core_ed25519.c" "$s/crypto_verify/verify.c" "$s/sodium/utils.c"
 
-"$cc" -c -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
+"${compile[@]}" -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
     ../blake3/c/{blake3,blake3_dispatch,blake3_portable}.c
 # Keep mbedTLS object names distinct from picotls's bundled algorithms.
 mkdir -p mbed
 (
     cd mbed
     rm -f ./*.o
-    "$cc" -c -I../../mbedtls/include -I../../mbedtls/library -I../../../src \
+    "${compile[@]}" -I../../mbedtls/include -I../../mbedtls/library -I../../../src \
         -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' ../../mbedtls/library/*.c
     for obj in *.o; do mv "$obj" "../mbed_$obj"; done
 )
