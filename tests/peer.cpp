@@ -9,6 +9,37 @@ static void check(bool ok) {
     if (!ok) throw iroh::Error("interop check failed");
 }
 
+static void check_transfer(iroh::Connection& c) {
+    if (!std::getenv("IROH_TEST_UPGRADE")) return;
+    for (auto& path : c.paths()) {
+        if (!path.is_relay() && path.selected && path.bytes_sent >= 1048576 && path.bytes_received >= 1048576) {
+            std::cerr << "MiB in each direction via " << path.remote.ip << '\n';
+            return;
+        }
+    }
+    throw iroh::Error("missing direct traffic");
+}
+
+static void migrate(iroh::Connection& c) {
+    auto port = std::getenv("IROH_TEST_PATH");
+    if (!port) return;
+    check(c.multipath());
+    auto paths = c.paths();
+    check(paths.size() == 1);
+    iroh::Address target{"127.0.0.1", uint16_t(std::stoi(port))};
+    c.open_path(target);
+    for (int i = 0; i < 200; ++i) {
+        for (auto& p : c.paths()) {
+            if (p.remote == target) {
+                c.abandon_path(paths.front().id);
+                return;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw iroh::Error("new path did not validate");
+}
+
 static void echo(iroh::Connection c) {
     auto bi = c.accept_bi();
     auto data = bi.read_to_end(4 << 20);
@@ -18,7 +49,9 @@ static void echo(iroh::Connection c) {
     auto tx = c.open_uni();
     tx.write_all(uni.read_to_end(4096));
     tx.finish();
-    c.send_datagram(c.read_datagram());
+    auto msg = c.read_datagram();
+    check_transfer(c);
+    c.send_datagram(msg);
     c.wait_closed();
 }
 
@@ -29,13 +62,18 @@ int main(int argc, char** argv) {
         std::string_view alpn = argv[2];
         iroh::Endpoint ep({argv[3], 0});
         ep.set_timeout(8000);
+        bool upgrade = std::getenv("IROH_TEST_UPGRADE");
         if (auto url = std::getenv("IROH_TEST_RELAY")) {
-            ep.use_relay(url, std::getenv("IROH_TEST_CA"));
-            check(ep.addr().addresses.empty());
+            auto ca = std::getenv("IROH_TEST_CA");
+            if (upgrade) ep.set_relays({{url, ca}});
+            else ep.use_relay(url, ca);
+            check(ep.addr().addresses.empty() != upgrade);
         }
         bool multi = argv[1] == "multi"sv;
         if (multi || (serve && argc == 4)) ep.listen({std::string(alpn)});
-        std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << ep.addr().ticket() << std::endl;
+        auto advertised = ep.addr();
+        if (upgrade) advertised.addresses.clear();
+        std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << advertised.ticket() << std::endl;
         if (multi) {
             std::vector<iroh::Connection> all;
             for (int i = 0; i < 4; ++i) {
@@ -53,13 +91,26 @@ int main(int argc, char** argv) {
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
+        if (upgrade) {
+            check(c.multipath());
+            c.wait_direct();
+            bool relay = false, direct = false;
+            for (auto& path : c.paths()) {
+                relay |= path.is_relay() && !path.selected;
+                direct |= !path.is_relay() && path.selected;
+            }
+            check(direct && relay);
+            std::cerr << "C++ direct path validated, relay in reserve\n";
+        }
         if (serve) {
             echo(c);
         } else {
             std::string data;
             for (unsigned i = 0; i < 1048576; ++i) data += char(i);
             auto bi = c.open_bi();
-            bi.write_all(data);
+            bi.write_all(std::string_view(data).substr(0, 1024));
+            migrate(c);
+            bi.write_all(std::string_view(data).substr(1024));
             bi.finish();
             check(bi.read_to_end(data.size()) == data);
             auto uni = c.open_uni();
@@ -68,6 +119,7 @@ int main(int argc, char** argv) {
             check(c.accept_uni().read_to_end(10) == "uni\0stream"sv);
             c.send_datagram("datagram");
             check(c.read_datagram() == "datagram");
+            check_transfer(c);
             c.close();
         }
     } catch (const std::exception& e) {

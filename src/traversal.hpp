@@ -1,0 +1,46 @@
+#pragma once
+#include "net.hpp"
+#include <map>
+#include <picoquic.h>
+
+namespace iroh::detail {
+
+// Noq's NAT traversal extension runs entirely on authenticated QUIC packets.
+// Only clients initiate paths. Servers advertise candidates and answer probes.
+struct Traversal {
+    static constexpr uint8_t limit = 32;
+    void init(picoquic_cnx_t* c, int fd, const NetAddr& bind);
+    int receive(uint64_t kind, const uint8_t* data, size_t size);
+    void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from);
+    uint64_t drive(const std::vector<Address>& local, uint64_t now);
+    bool has_direct() const;
+    void prefer_direct();
+    int open(const Address& peer);
+
+    struct Candidate {
+        Address address;
+        uint64_t seq = 0;
+        std::vector<uint64_t> challenges;
+        uint64_t next = 0;
+        bool answered = false;
+        bool opened = false;
+    };
+
+    bool valid(const Address& address) const;
+    void send_address(uint64_t type, uint64_t number, const Address& address);
+    void send_probe(uint64_t path, const Address& target, uint8_t kind, uint64_t nonce);
+    void update_local(const std::vector<Address>& local);
+    picoquic_cnx_t* conn_ = nullptr;
+    int fd_ = -1;
+    NetAddr bind_;
+    uint64_t next_seq_ = 0;
+    uint64_t round_ = 0;
+    uint64_t next_round_ = 0;
+    uint64_t budget_time_ = 0;
+    unsigned sent_ = 0;
+    bool changed_ = false;
+    std::vector<Candidate> local_;
+    std::vector<Candidate> candidates_;
+};
+
+}

@@ -1,6 +1,6 @@
 #include "relay.hpp"
 #include "discovery.hpp"
-#include "net.hpp"
+#include "traversal.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -56,6 +56,7 @@ struct Flow {
 struct State {
     picoquic_cnx_t* conn = nullptr;
     Auth auth;
+    Traversal traversal;
     std::string alpn;
     bool client = false;
     bool ready = false;
@@ -123,6 +124,8 @@ struct Socket {
     bool stopping = false;
     std::string failure;
     uint32_t timeout = 10000;
+    bool automatic = false;
+    std::vector<Address> candidates;
     std::unique_ptr<Relay> relay;
     std::map<uint16_t, EndpointId> relay_peers;
     std::vector<std::string> protocols;
@@ -138,6 +141,7 @@ struct Socket {
         if (bind(udp.value, local.ptr(), local.len) || getsockname(udp.value, local.ptr(), &local.len))
             io_error("bind");
         address = NetAddr::decode(local.ptr());
+        if (address.ip != "0.0.0.0" && address.ip != "::") candidates.push_back(address);
         int pipe[2];
         if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK)) io_error("pipe");
         wake_read.value = pipe[0];
@@ -205,6 +209,7 @@ struct Socket {
             s->conn = c;
             s->client = picoquic_is_client(c);
             s->auth.identity = &identity;
+            s->traversal.init(c, udp.value, local);
             if (!s->client) {
                 s->auth.expected = pin;
                 sockaddr* peer = nullptr;
@@ -257,7 +262,7 @@ struct Socket {
     }
 
     static int event(picoquic_cnx_t* c, uint64_t id, uint8_t* bytes, size_t len,
-                     picoquic_call_back_event_t kind, void* arg, void*) {
+                     picoquic_call_back_event_t kind, void* arg, void* context) {
         auto& self = *static_cast<Socket*>(arg);
         auto s = self.state(c);
         switch (kind) {
@@ -294,6 +299,12 @@ struct Socket {
         case picoquic_callback_stream_reset:
         case picoquic_callback_stop_sending:
             return s->stream(id, bytes, len, kind);
+        case picoquic_callback_n0_address:
+            return s->traversal.receive(id, bytes, len);
+        case picoquic_callback_n0_probe:
+            if (s->ready && !s->closed)
+                s->traversal.probe(id, bytes, len, static_cast<sockaddr*>(context));
+            break;
         case picoquic_callback_datagram:
             if (s->datagrams.size() == 128) s->datagrams.pop_front();
             s->datagrams.emplace_back(reinterpret_cast<char*>(bytes), len);
@@ -305,12 +316,6 @@ struct Socket {
 
     // Isolate WebSocket identities in a separate address space. A UDP
     // packet is never accepted with a synthetic relay address.
-    static bool synthetic(const sockaddr* a) {
-        if (!a || a->sa_family != AF_INET6) return false;
-        static const uint8_t prefix[16] = {0xfd, 0x69, 0x72, 0x6f, 0x68};
-        return !memcmp(&reinterpret_cast<const sockaddr_in6*>(a)->sin6_addr, prefix, 16);
-    }
-
     const EndpointId* relay_peer(const sockaddr* a) const {
         if (!synthetic(a)) return nullptr;
         auto p = relay_peers.find(ntohs(reinterpret_cast<const sockaddr_in6*>(a)->sin6_port));
@@ -335,7 +340,7 @@ struct Socket {
             auto n = recvfrom(udp.value, buf, sizeof(buf), 0, from.ptr(), &from.len);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvfrom");
-            if (!n || synthetic(from.ptr()) || relay) continue;
+            if (!n || synthetic(from.ptr()) || (relay && !automatic)) continue;
             picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
                                      picoquic_current_time());
         }
@@ -384,7 +389,14 @@ struct Socket {
                 Lock lock(mutex);
                 char tokens[256];
                 while (::read(wake_read.value, tokens, sizeof(tokens)) > 0) {}
-                if (!stopping) receive();
+                uint64_t next_probe = UINT64_MAX;
+                if (!stopping) {
+                    receive();
+                    for (auto& [c, s] : sessions) {
+                        if (s->ready && !s->closed)
+                            next_probe = std::min(next_probe, s->traversal.drive(candidates, picoquic_current_time()));
+                    }
+                }
                 flush();
                 // The engine retires servers itself but leaves client cleanup
                 // to the owner after the QUIC draining period.
@@ -397,7 +409,9 @@ struct Socket {
                 if (stopping) return;
                 pollfd fds[] = {{wake_read.value, POLLIN, 0}, {udp.value, POLLIN, 0},
                                 {relay ? relay->fd() : -1, POLLIN, 0}};
-                auto delay = picoquic_get_next_wake_delay(engine.get(), picoquic_current_time(), 1000000);
+                auto t = picoquic_current_time();
+                auto delay = picoquic_get_next_wake_delay(engine.get(), t, 1000000);
+                if (next_probe < t + uint64_t(delay)) delay = next_probe > t ? int64_t(next_probe - t) : 0;
                 lock.unlock();
                 if (poll(fds, 3, int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
             }
@@ -463,14 +477,59 @@ EndpointId Endpoint::id() const { return socket_->identity.id; }
 Address Endpoint::local_addr() const { return socket_->address; }
 EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
-    if (socket_->relay) return {id(), {}, {socket_->relay->url()}};
-    return {id(), {local_addr()}, {}};
+    EndpointAddr result;
+    result.id = id();
+    if (!socket_->relay || socket_->automatic) result.addresses = socket_->candidates;
+    if (socket_->relay) result.relays.push_back(socket_->relay->url());
+    return result;
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
     std::lock_guard guard(socket_->mutex);
     if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
+    socket_->automatic = false;
+    auto tp = *picoquic_get_default_tp(socket_->engine.get());
+    tp.n0_max_addresses = 0;
+    picoquic_set_default_tp(socket_->engine.get(), &tp);
+    socket_->wake();
+}
+
+void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
+    if (relays.empty()) return use_direct();
+    std::lock_guard guard(socket_->mutex);
+    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
+    std::string last;
+    for (auto& config : relays) {
+        try {
+            socket_->relay = std::make_unique<detail::Relay>(socket_->identity, config.url, config.ca_bundle,
+                                                            socket_->timeout / relays.size());
+            socket_->automatic = true;
+            auto tp = *picoquic_get_default_tp(socket_->engine.get());
+            tp.n0_max_addresses = detail::Traversal::limit;
+            picoquic_set_default_tp(socket_->engine.get(), &tp);
+            socket_->wake();
+            return;
+        } catch (const Error& e) { last = e.what(); }
+    }
+    throw Error("no available relay: " + last);
+}
+
+void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
+    std::lock_guard guard(socket_->mutex);
+    std::vector<Address> candidates;
+    if (socket_->address.ip != "0.0.0.0" && socket_->address.ip != "::")
+        candidates.push_back(socket_->address);
+    for (auto& addr : addresses) {
+        detail::NetAddr a(addr);
+        if (!addr.port || a.storage.ss_family != socket_->local.storage.ss_family || detail::synthetic(a.ptr()))
+            throw Error("invalid external address");
+        auto canonical = detail::NetAddr::decode(a.ptr());
+        if (std::find(candidates.begin(), candidates.end(), canonical) == candidates.end())
+            candidates.push_back(canonical);
+    }
+    if (candidates.size() > detail::Traversal::limit) throw Error("too many external addresses");
+    socket_->candidates = std::move(candidates);
     socket_->wake();
 }
 
@@ -482,6 +541,10 @@ void Endpoint::use_direct() {
     std::lock_guard guard(socket_->mutex);
     if (!socket_->sessions.empty()) throw Error("endpoint already in use");
     socket_->relay.reset();
+    socket_->automatic = false;
+    auto tp = *picoquic_get_default_tp(socket_->engine.get());
+    tp.n0_max_addresses = 0;
+    picoquic_set_default_tp(socket_->engine.get(), &tp);
     socket_->wake();
 }
 
@@ -526,21 +589,23 @@ Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) 
     detail::Lock lock(sock.mutex);
     sock.check();
     std::vector<detail::NetAddr> targets;
-    if (sock.relay) {
-        targets.push_back(sock.label(remote.id));
-    } else {
+    if (!sock.relay || sock.automatic) {
         for (auto& a : remote.addresses) {
             if (!a.port || a.ip.contains(':') != (sock.local.storage.ss_family == AF_INET6)) continue;
             detail::NetAddr target(a);
-            if (!sock.synthetic(target.ptr())) targets.push_back(target);
+            if (!detail::synthetic(target.ptr())) targets.push_back(target);
         }
     }
+    if (sock.relay && (!sock.automatic ||
+        std::find(remote.relays.begin(), remote.relays.end(), sock.relay->url()) != remote.relays.end()))
+        targets.push_back(sock.label(remote.id));
     if (targets.empty()) throw Error("no direct address for this socket family");
     auto deadline = sock.deadline();
     auto remaining = targets.size();
     for (auto& target : targets) {
         auto start = detail::Clock::now();
         auto until = start + (deadline - start) / int64_t(remaining--);
+        if (remaining) until = std::min(until, start + detail::Millis(750));
         auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
                                     target.ptr(), picoquic_current_time(), 1, nullptr, std::string(alpn).c_str(), 1);
         if (!c) throw Error("cannot allocate QUIC connection");
@@ -573,6 +638,68 @@ Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std:
 EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
 std::string Connection::alpn() const { return session_->state->alpn; }
 bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
+
+bool Connection::multipath() const {
+    std::lock_guard guard(session_->socket->mutex);
+    session_->state->check();
+    return session_->state->conn->is_multipath_enabled;
+}
+
+std::vector<Path> Connection::paths() const {
+    auto& sock = *session_->socket;
+    std::lock_guard guard(sock.mutex);
+    session_->state->check();
+    auto c = session_->state->conn;
+    std::vector<Path> paths;
+    for (int i = 0; i < c->nb_paths; ++i) {
+        auto p = c->path[i];
+        if (p->path_is_demoted || !p->first_tuple->challenge_verified) continue;
+        Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
+                  p->smoothed_rtt, p->bytes_sent, p->received};
+        auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
+        if (detail::synthetic(peer)) info.relay = sock.relay->url();
+        else info.remote = detail::NetAddr::decode(peer);
+        paths.push_back(info);
+    }
+    return paths;
+}
+
+void Connection::wait_direct() {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto until = sock.deadline();
+    for (;;) {
+        session_->state->check();
+        if (session_->state->traversal.has_direct()) return;
+        sock.wait(lock, until);
+    }
+}
+
+void Connection::open_path(const Address& remote) {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    auto until = sock.deadline();
+    for (;;) {
+        s.check();
+        int rc = s.traversal.open(remote);
+        if (rc == 0) {
+            sock.wake();
+            return;
+        }
+        if (rc != PICOQUIC_ERROR_PATH_CID_BLOCKED && rc != PICOQUIC_ERROR_PATH_ID_BLOCKED)
+            throw Error("cannot open QUIC path");
+        sock.wait(lock, until);
+    }
+}
+
+void Connection::abandon_path(uint64_t id) {
+    std::lock_guard guard(session_->socket->mutex);
+    session_->state->check();
+    if (picoquic_abandon_path(session_->state->conn, id, 0, picoquic_current_time()))
+        throw Error("cannot abandon QUIC path");
+    session_->socket->wake();
+}
 
 Stream Connection::open_bi() {
     std::lock_guard guard(session_->socket->mutex);

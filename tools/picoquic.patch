@@ -1,3 +1,138 @@
+--- a/frames.c
++++ b/frames.c
+@@ -7262,6 +7262,30 @@
+                             bytes = picoquic_decode_bdp_frame(cnx, bytes, bytes_max, current_time, addr_from, path_x);
+                             ack_needed = 1;
+                             break;
++                        case picoquic_n0_add_v4:
++                        case picoquic_n0_add_v6:
++                        case picoquic_n0_reach_v4:
++                        case picoquic_n0_reach_v6:
++                        case picoquic_n0_remove: {
++                            const uint8_t* payload = bytes;
++                            int from_client = frame_id64 == picoquic_n0_reach_v4 || frame_id64 == picoquic_n0_reach_v6;
++                            if (!cnx->is_multipath_enabled || !cnx->local_parameters.n0_max_addresses ||
++                                !cnx->remote_parameters.n0_max_addresses || epoch != picoquic_epoch_1rtt ||
++                                from_client == cnx->client_mode) {
++                                picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION, frame_id64);
++                                bytes = NULL;
++                                break;
++                            }
++                            bytes = frame_id64 == picoquic_n0_remove ? picoquic_frames_varint_skip(bytes, bytes_max) :
++                                picoquic_skip_observed_address_frame(bytes, bytes_max, frame_id64);
++                            if (bytes == NULL || cnx->callback_fn(cnx, frame_id64, (uint8_t*)payload, bytes - payload,
++                                picoquic_callback_n0_address, cnx->callback_ctx, NULL) != 0) {
++                                picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_FRAME_FORMAT_ERROR, frame_id64);
++                                bytes = NULL;
++                            }
++                            ack_needed = 1;
++                            break;
++                        }
+                         case picoquic_frame_type_observed_address_v4:
+                         case picoquic_frame_type_observed_address_v6:
+                             is_path_probing_frame = 1;
+@@ -7581,6 +7605,14 @@
+                     bytes = picoquic_skip_retire_connection_id_frame(bytes_before_type, bytes_max, 1);
+                     *pure_ack = 0;
+                     break;
++                case picoquic_n0_remove:
++                    bytes = picoquic_frames_varint_skip(bytes, bytes_max);
++                    *pure_ack = 0;
++                    break;
++                case picoquic_n0_add_v4:
++                case picoquic_n0_add_v6:
++                case picoquic_n0_reach_v4:
++                case picoquic_n0_reach_v6:
+                 case picoquic_frame_type_observed_address_v4:
+                 case picoquic_frame_type_observed_address_v6:
+                     bytes = picoquic_skip_observed_address_frame(bytes, bytes_max, frame_id64);
+--- a/packet.c
++++ b/packet.c
+@@ -1984,6 +1984,10 @@
+             picoquic_path_t* path_x = cnx->path[path_id];
+
+
++            if (ph->n0_probe) {
++                return cnx->callback_fn(cnx, path_x->unique_path_id, bytes + ph->offset, ph->payload_length,
++                    picoquic_callback_n0_probe, cnx->callback_ctx, addr_from);
++            }
+             /* Check and report SCONE advice */
+             picoquic_scone_report(cnx, path_id);
+             if (tuple != NULL) {
+@@ -2166,8 +2170,31 @@
+
+     if (ret == 0 && cnx != NULL) {
+         if (ph.ptype == picoquic_packet_1rtt_protected) {
+-            /* Find the arrival path and update its state */
+-            ret = picoquic_find_incoming_path(cnx, &ph, addr_from, addr_to, if_index_to, current_time, &path_id, &tuple);
++            /* Noq probes a new address using a validated path's CID. A probe
++             * is not a migration of that path. Keep the original tuple. */
++            ph.n0_probe = 0;
++            if (cnx->is_multipath_enabled && cnx->local_parameters.n0_max_addresses &&
++                cnx->remote_parameters.n0_max_addresses && ph.l_cid != NULL && ph.payload_length >= 9) {
++                int i = picoquic_find_path_by_unique_id(cnx, ph.l_cid->path_id);
++                if (i >= 0 && cnx->path[i]->first_tuple->challenge_verified &&
++                    picoquic_compare_addr(addr_from, (struct sockaddr*)&cnx->path[i]->first_tuple->peer_addr) != 0) {
++                    const uint8_t* payload = bytes + ph.offset;
++                    size_t n = 0;
++                    while (ph.payload_length - n >= 9 && n < 18 &&
++                        (payload[n] == picoquic_frame_type_path_challenge || payload[n] == picoquic_frame_type_path_response))
++                        n += 9;
++                    if (n > 0) {
++                        while (n < ph.payload_length && payload[n] == 0) n++;
++                        if (n == ph.payload_length) {
++                            ph.n0_probe = 1;
++                            path_id = i;
++                        }
++                    }
++                }
++            }
++            if (!ph.n0_probe) {
++                ret = picoquic_find_incoming_path(cnx, &ph, addr_from, addr_to, if_index_to, current_time, &path_id, &tuple);
++            }
+         }
+         else {
+             path_id = 0;
+--- a/picoquic.h
++++ b/picoquic.h
+@@ -266,6 +266,12 @@
+ #define picoquic_tp_reset_stream_at 0x1d /* per draft-ietf-quic-reliable-stream-reset-11 (and -10) */
+ #define picoquic_tp_qmux_max_record_size 0x0571c59429cd0845ull /* per draft-ietf-quic-qmux-01 */
+ #define picoquic_tp_is_scone_supported 0x219e
++#define picoquic_tp_n0_nat_traversal 0x3d7f91120401ull
++#define picoquic_n0_add_v4 0x3d7f90
++#define picoquic_n0_add_v6 0x3d7f91
++#define picoquic_n0_reach_v4 0x3d7f92
++#define picoquic_n0_reach_v6 0x3d7f93
++#define picoquic_n0_remove 0x3d7f94
+
+ /* Packet contexts */
+ typedef enum {
+@@ -367,6 +373,7 @@
+     unsigned int loss_bit_Q : 1;
+     unsigned int loss_bit_L : 1;
+     unsigned int quic_bit_is_zero : 1;
++    unsigned int n0_probe : 1;
+
+     size_t token_length;
+     const uint8_t* token_bytes;
+@@ -429,6 +436,8 @@
+     picoquic_callback_stream_released, /* Stream fully retired: bytes=NULL, len=0,
+                                        * stream_ctx = the app_stream_ctx the app set;
+                                        * picoquic will not call back with this stream_ctx again. */
++    picoquic_callback_n0_address,
++    picoquic_callback_n0_probe,
+     picoquic_callback_scone_indication /* Received a scone indication of the long term incoming rate */
+ } picoquic_call_back_event_t;
+
+@@ -473,6 +482,7 @@
+     picoquic_tp_version_negotiation_t version_negotiation;
+     int enable_bdp_frame;
+     uint64_t initial_max_path_id;
++    uint8_t n0_max_addresses;
+     int address_discovery_mode; /* 0=none, 1=provide only, 2=receive only, 3=both */
+     int is_reset_stream_at_enabled; /* 1: enabled. 0: not there. (default) */
+     int is_scone_supported; /* 1: want to receive scone, default : 0 */
 --- a/picoquic_crypto_provider_api.h
 +++ b/picoquic_crypto_provider_api.h
 @@ -109,7 +109,7 @@
@@ -128,3 +263,46 @@
  }
 
  /*
+--- a/transport.c
++++ b/transport.c
+@@ -467,6 +467,18 @@
+             bytes = picoquic_transport_param_type_varint_encode(bytes, bytes_max,
+                 picoquic_tp_initial_max_path_id,
+                 (uint64_t)cnx->local_parameters.initial_max_path_id);
++        }
++
++        /* Noq encodes a single nonzero byte, not a variable-length integer. */
++        if (cnx->local_parameters.n0_max_addresses != 0 && bytes != NULL &&
++            (cnx->client_mode || cnx->remote_parameters.n0_max_addresses != 0)) {
++            bytes = picoquic_frames_varint_encode(bytes, bytes_max, picoquic_tp_n0_nat_traversal);
++            if (bytes && bytes_max - bytes >= 2) {
++                *bytes++ = 1;
++                *bytes++ = cnx->local_parameters.n0_max_addresses;
++            } else {
++                bytes = NULL;
++            }
+         }
+
+         if (cnx->local_parameters.address_discovery_mode > 0 && bytes != NULL) {
+@@ -553,6 +565,7 @@
+     cnx->remote_parameters.do_grease_quic_bit = 0;
+     cnx->remote_parameters.enable_bdp_frame = 0;
+     cnx->remote_parameters.initial_max_path_id = 0;
++    cnx->remote_parameters.n0_max_addresses = 0;
+     cnx->remote_parameters.address_discovery_mode = 0;
+     cnx->remote_parameters.is_reset_stream_at_enabled = 0;
+     cnx->remote_parameters.is_scone_supported = 0;
+@@ -872,6 +885,13 @@
+                         else {
+                             cnx->remote_parameters.do_grease_quic_bit = 1;
+                         }
++                    }
++                    break;
++                case picoquic_tp_n0_nat_traversal:
++                    if (extension_length != 1 || !bytes[byte_index] || cnx->remote_parameters.n0_max_addresses) {
++                        ret = picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_PARAMETER_ERROR, 0);
++                    } else {
++                        cnx->remote_parameters.n0_max_addresses = bytes[byte_index];
+                     }
+                     break;
+                 case picoquic_tp_initial_max_path_id:

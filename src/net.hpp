@@ -11,6 +11,12 @@ namespace iroh::detail {
     throw Error(std::string(what) + ": " + strerror(errno));
 }
 
+inline bool synthetic(const sockaddr* a) {
+    if (!a || a->sa_family != AF_INET6) return false;
+    static const uint8_t prefix[16] = {0xfd, 0x69, 0x72, 0x6f, 0x68};
+    return !memcmp(&reinterpret_cast<const sockaddr_in6*>(a)->sin6_addr, prefix, 16);
+}
+
 struct Fd {
     int value = -1;
     Fd() = default;

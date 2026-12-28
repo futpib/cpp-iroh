@@ -45,6 +45,30 @@ fn discovery(mode: &str, path: &str) {
     }
 }
 
+async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
+    if env::var_os("IROH_TEST_UPGRADE").is_some() {
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let paths = c.paths();
+                if paths.iter().any(|p| p.is_selected() && !p.is_relay()) {
+                    assert!(paths.iter().any(|p| p.is_relay()));
+                    eprintln!("Rust selected direct path alongside relay");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no direct path");
+    } else {
+        assert!(
+            c.paths()
+                .iter()
+                .any(|p| p.is_selected() && p.is_relay() == relayed)
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = env::args().collect();
@@ -106,11 +130,7 @@ async fn main() {
             let c = ep.accept().await.unwrap().await.unwrap();
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
-            assert!(
-                c.paths()
-                    .iter()
-                    .any(|p| p.is_selected() && p.is_relay() == relayed)
-            );
+            check_path(&c, relayed).await;
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             let data = rx.read_to_end(4 << 20).await.unwrap();
             tx.write_all(&data).await.unwrap();
@@ -134,11 +154,7 @@ async fn main() {
                 .unwrap();
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
-            assert!(
-                c.paths()
-                    .iter()
-                    .any(|p| p.is_selected() && p.is_relay() == relayed)
-            );
+            check_path(&c, relayed).await;
             let (mut tx, mut rx) = c.open_bi().await.unwrap();
             let data: Vec<u8> = (0..1_048_576).map(|i| i as u8).collect();
             tx.write_all(&data).await.unwrap();

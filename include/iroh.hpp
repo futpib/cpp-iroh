@@ -28,6 +28,24 @@ struct EndpointId {
 struct Address {
     std::string ip;
     uint16_t port = 0;
+    bool operator==(const Address&) const = default;
+};
+
+struct RelayConfig {
+    std::string url;
+    std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
+    uint16_t quic_port = 0;
+};
+
+struct Path {
+    uint64_t id;
+    Address remote;
+    std::string relay;
+    bool selected;
+    uint64_t rtt_us;
+    uint64_t bytes_sent;
+    uint64_t bytes_received;
+    bool is_relay() const { return !relay.empty(); }
 };
 
 struct EndpointAddr {
@@ -68,6 +86,11 @@ public:
     EndpointId remote_id() const;
     std::string alpn() const;
     bool hybrid_key_exchange() const;
+    bool multipath() const;
+    std::vector<Path> paths() const;
+    void wait_direct();
+    void open_path(const Address& remote);
+    void abandon_path(uint64_t id);
     Stream open_bi();
     Stream open_uni();
     Stream accept_bi();
@@ -103,6 +126,9 @@ public:
     void set_timeout(uint32_t milliseconds);
     // Select a specific HTTPS home relay for both accepting and dialing.
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
+    // Prefer UDP, choose among trusted relays, and exchange candidates with peers.
+    void set_relays(const std::vector<RelayConfig>& relays);
+    void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
     void listen(const std::vector<std::string>& alpns);

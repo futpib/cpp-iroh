@@ -7,6 +7,7 @@ import socket
 import subprocess as sp
 import time
 import tempfile
+import threading
 from unittest.mock import patch
 
 CPP = "build/peer"
@@ -46,6 +47,51 @@ def exchange(server, client, ip, stale=None):
             assert remote == "peer " + identity and out.strip() == "peer " + local.split()[0]
             print(f"{client} -> {server} ({ip}) OK {time.monotonic() - start:.2f}s", flush=True)
         finally:
+            if listener.poll() is None:
+                listener.kill()
+
+
+def migration(server):
+    ip = "127.0.0.1"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, sp.Popen(
+            peer(server, "serve", ip), stdout=sp.PIPE, text=True) as listener:
+        udp.bind((ip, 0))
+        udp.settimeout(0.1)
+        identity, port, ticket = listener.stdout.readline().split()
+        destination = (ip, int(port))
+        stopped = threading.Event()
+        traffic = [0, 0]
+
+        def forward():
+            client = None
+            while not stopped.is_set():
+                try:
+                    buf, src = udp.recvfrom(65536)
+                except socket.timeout:
+                    continue
+                if src == destination:
+                    traffic[0] += len(buf)
+                    udp.sendto(buf, client)
+                else:
+                    traffic[1] += len(buf)
+                    client = src
+                    udp.sendto(buf, destination)
+
+        proxy = threading.Thread(target=forward)
+        proxy.start()
+        try:
+            env = dict(os.environ, IROH_TEST_PATH=str(udp.getsockname()[1]))
+            result = sp.run(peer(CPP, "dial", ip, ticket), check=True, env=env,
+                            stdout=sp.PIPE, text=True, timeout=20)
+            out, _ = listener.communicate(timeout=10)
+            assert listener.returncode == 0
+            local, remote = result.stdout.splitlines()
+            assert remote == "peer " + identity and out.strip() == "peer " + local.split()[0]
+            assert min(traffic) >= 1048576, traffic
+            print(f"Live stream migrated to second UDP path with {server} OK", flush=True)
+        finally:
+            stopped.set()
+            proxy.join()
             if listener.poll() is None:
                 listener.kill()
 
@@ -121,6 +167,17 @@ def relayed():
                     print("Testing relay-only tickets via Rust iroh-relay v3", flush=True)
                     exchange(CPP, RUST, "127.0.0.1")
                     exchange(RUST, CPP, "127.0.0.1")
+                    with patch.dict(os.environ, IROH_TEST_UPGRADE="1"):
+                        print("Testing upgrades from relay-only tickets to direct paths", flush=True)
+                        for server, client in [(RUST, CPP), (CPP, RUST), (CPP, CPP)]:
+                            exchange(server, client, "127.0.0.1")
+                        exchange(CPP, CPP, "::1")
+                        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+                            silent.bind(("127.0.0.1", 0))
+                            silent.settimeout(1)
+                            exchange(RUST, CPP, "127.0.0.1", silent)
+                            assert len(silent.recv(1500)) >= 1200
+                            print("Stale UDP -> relay -> direct OK", flush=True)
             finally:
                 relay.kill()
 
@@ -144,6 +201,8 @@ if __name__ == "__main__":
         assert len(silent.recv(1500)) >= 1200
         print("Reached Rust peer after silent first address", flush=True)
     concurrent()
+    migration(CPP)
+    migration(RUST)
     for case in ["client ID", "server ID", "ALPN"]:
         reject(case)
     relayed()
