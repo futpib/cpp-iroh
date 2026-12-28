@@ -45,7 +45,11 @@ async fn relay(cert_path: &str) {
             .unwrap(),
         );
         relay.min_protocol_version = iroh_relay::http::ProtocolVersion::V3;
-        relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
+        let mut urls = vec![url.parse().unwrap()];
+        if let Ok(external) = env::var("IROH_TEST_RELAY_PUBLIC") {
+            urls.push(external.parse().unwrap());
+        }
+        relay.relay_urls = Some(RelayUrls::new(urls).unwrap());
         let mut config = ServerConfig::default();
         config.relay = Some(relay);
         config.quic = Some(QuicConfig::new((bind_ip, 0)));

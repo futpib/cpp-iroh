@@ -11,7 +11,7 @@ static void stage(const char* name) {
 }
 
 static void wait_for(iroh::Endpoint& ep, std::vector<std::string> expected) {
-    for (int i = 0; i < 500; ++i) {
+    for (int i = 0; i < 1000; ++i) {
         if (ep.addr().relays == expected) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
@@ -23,8 +23,48 @@ static void verify(iroh::Connection& c, const std::string& url) {
     assert(paths.size() == 1 && paths[0].is_relay() && paths[0].relay == url);
 }
 
+static void partial(const std::vector<iroh::RelayConfig>& links) {
+    auto first = links[0].url, second = links[1].url;
+    iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
+    a.set_relays(links);
+    b.set_relays(links);
+    a.listen({"test"});
+    auto client = b.connect(a.addr(), "test");
+    auto server = a.accept();
+    verify(client, first);
+    auto tx = client.open_bi();
+    tx.write_all("before");
+    auto rx = server.accept_bi();
+    assert(rx.read(6) == "before");
+    stage("connected");
+    verify(client, first);
+    verify(server, first);
+    wait_for(a, {first, second});
+    a.network_change();
+    wait_for(a, {second});
+    wait_for(b, {first, second});
+    for (int i = 0; i < 300 && client.paths().front().relay == first; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    verify(client, second);
+    tx.write_all("after");
+    tx.finish();
+    assert(rx.read_to_end(5) == "after");
+    rx.write_all("reply");
+    rx.finish();
+    assert(tx.read_to_end(5) == "reply");
+    verify(server, second);
+    client.close(42);
+    server.wait_closed();
+    assert(server.close_code() == 42);
+    std::cout << "survived partial outage" << std::endl;
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 5) {
+            partial({{argv[1], argv[2]}, {argv[3], argv[4]}});
+            return 0;
+        }
         if (argc != 6) return 2;
         std::string first = argv[1], second = argv[3];
         std::vector<iroh::RelayConfig> options{{argv[5], argv[2]}, {first, argv[2]}, {second, argv[4]}};

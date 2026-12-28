@@ -298,7 +298,7 @@ struct Relay::Impl : Https {
     using Https::Https;
     std::string partial;
     bool fragmented = false;
-    std::string batch;
+    std::string batch, pong;
     size_t pos = 0, segment = 0;
     EndpointId sender;
 
@@ -434,6 +434,17 @@ void Relay::send(const EndpointId& dst, const uint8_t* data, size_t size) {
     impl_->frame(payload);
 }
 
+void Relay::ping() {
+    std::string payload(9, '\0');
+    payload[0] = 9;
+    ptls_minicrypto_random_bytes(payload.data() + 1, 8);
+    impl_->frame(payload);
+    payload[0] = 10;
+    impl_->pong = std::move(payload);
+}
+
+bool Relay::awaiting_pong() const { return !impl_->pong.empty(); }
+
 bool Relay::receive(EndpointId& src, uint8_t* data, size_t& len, uint64_t until) {
     auto& r = *impl_;
     while (r.pos == r.batch.size()) {
@@ -441,6 +452,15 @@ bool Relay::receive(EndpointId& src, uint8_t* data, size_t& len, uint64_t until)
         if (!r.message(msg, until)) return false;
         if (msg.empty()) throw Error("empty relay message");
         unsigned tag = uint8_t(msg[0]);
+        if (tag == 8 && msg.size() == 33) {
+            memcpy(src.bytes.data(), msg.data() + 1, 32);
+            len = 0;
+            return true;
+        }
+        if (tag == 10 && msg == r.pong) {
+            r.pong.clear();
+            continue;
+        }
         if (tag == 9 && msg.size() == 9) {
             msg[0] = 10;
             r.frame(msg);

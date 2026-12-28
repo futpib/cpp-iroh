@@ -51,6 +51,7 @@ struct RelayLink::Impl {
     bool attempted = false;
     bool active = false;
     bool stopping = false;
+    bool probe = false;
     std::string error;
     Queue incoming, outgoing;
     std::shared_ptr<Qad> qad;
@@ -76,9 +77,17 @@ struct RelayLink::Impl {
     }
 
     void drive(Relay& relay) {
+        constexpr uint64_t ms = 1000000;
+        auto next_ping = now() + 15000 * ms;
+        uint64_t expires = 0;
         for (;;) {
             char tokens[256];
             while (::read(wake_read.value, tokens, sizeof(tokens)) > 0) {}
+            {
+                std::lock_guard guard(mutex);
+                if (probe) next_ping = 0;
+                probe = false;
+            }
             bool pending = false;
             for (unsigned i = 0; i < 64; ++i) {
                 Packet packet;
@@ -105,9 +114,19 @@ struct RelayLink::Impl {
                 signal_fd(notify);
                 if (i == 63) pending = true;
             }
+            auto t = now();
+            if (relay.awaiting_pong()) {
+                if (t >= expires) throw Timeout("relay ping timed out");
+            } else if (t >= next_ping) {
+                relay.ping();
+                next_ping = t + 15000 * ms;
+                expires = t + 5000 * ms;
+            }
             if (pending) continue;
+            auto deadline = relay.awaiting_pong() ? expires : next_ping;
+            int timeout_ms = int((deadline - t + ms - 1) / ms);
             pollfd fds[] = {{wake_read.value, POLLIN, 0}, {relay.fd(), POLLIN, 0}};
-            if (poll(fds, 2, -1) < 0 && errno != EINTR) io_error("relay poll");
+            if (poll(fds, 2, timeout_ms) < 0 && errno != EINTR) io_error("relay poll");
         }
     }
 
@@ -155,6 +174,12 @@ std::string RelayLink::wait_registration() {
 bool RelayLink::online() const {
     std::lock_guard guard(impl_->mutex);
     return impl_->active;
+}
+
+void RelayLink::probe() {
+    std::lock_guard guard(impl_->mutex);
+    impl_->probe = true;
+    signal_fd(impl_->wake_write.value);
 }
 
 std::shared_ptr<Qad> RelayLink::discovery() const {

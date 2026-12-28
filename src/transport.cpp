@@ -521,6 +521,18 @@ struct Socket {
         }
     }
 
+    void peer_gone(const EndpointId& peer, size_t index) {
+        for (auto& [c, s] : sessions) {
+            if (s->closed || s->relay_index != index || s->auth.expected != peer) continue;
+            for (size_t other : s->relay_choices) {
+                if (other != index && links[other]->online()) {
+                    s->relay_index = other;
+                    break;
+                }
+            }
+        }
+    }
+
     void receive() {
         uint8_t buf[65536];
         for (auto& port : sockets.ports) {
@@ -533,6 +545,11 @@ struct Socket {
                 EndpointId peer;
                 size_t n;
                 if (!links[index]->receive(peer, buf, n)) break;
+                if (i == 63) wake();
+                if (!n) {
+                    peer_gone(peer, index);
+                    continue;
+                }
                 NetAddr from;
                 try { from = label(peer, index); }
                 catch (const Error&) { continue; }
@@ -547,7 +564,6 @@ struct Socket {
                         (choices.empty() || std::find(choices.begin(), choices.end(), index) != choices.end()))
                         s->relay_index = index;
                 }
-                if (i == 63) wake();
             }
         }
     }
@@ -792,8 +808,10 @@ std::optional<Address> Endpoint::observed_addr() const {
 void Endpoint::network_change() {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
-    for (auto& link : socket_->links)
+    for (auto& link : socket_->links) {
+        link->probe();
         if (auto q = link->discovery()) q->refresh();
+    }
     socket_->wake();
 }
 

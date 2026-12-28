@@ -12,6 +12,9 @@ public:
     const std::string& url() const;
     const std::string& host() const;
     void send(const EndpointId& dst, const uint8_t* data, size_t size);
+    void ping();
+    bool awaiting_pong() const;
+    // A zero length reports that the relay lost its connection to src.
     bool receive(EndpointId& src, uint8_t* data, size_t& len, uint64_t until);
 
 private:
