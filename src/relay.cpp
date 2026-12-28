@@ -1,8 +1,10 @@
 #include "relay.hpp"
+#include "discovery.hpp"
 
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <map>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -24,7 +26,7 @@ void check(int code) {
     if (code >= 0) return;
     char msg[256]{};
     mbedtls_strerror(code, msg, sizeof(msg));
-    throw Error(std::string("relay TLS: ") + msg);
+    throw Error(std::string("HTTPS TLS: ") + msg);
 }
 
 std::string base64(const uint8_t* data, size_t len) {
@@ -46,10 +48,10 @@ struct Url {
 
     explicit Url(const std::string& url) {
         if (!url.starts_with("https://") || url.size() > 4096)
-            throw Error("expected an HTTPS relay URL");
+            throw Error("expected an HTTPS URL");
         for (unsigned char c : url)
             if (c <= 32 || c >= 127 || c == '@' || c == '?' || c == '#' || c == '\\')
-                throw Error("invalid relay URL");
+                throw Error("invalid HTTPS URL");
         auto slash = url.find('/', 8);
         path = slash == std::string::npos ? "/" : url.substr(slash);
         if (path.back() != '/') path += '/';
@@ -63,12 +65,12 @@ struct Url {
             host = host.substr(1, host.size() - 2);
         }
         if (host.ends_with(".")) host.pop_back();
-        if (host.empty() || host.ends_with(".")) throw Error("invalid relay host");
+        if (host.empty() || host.ends_with(".")) throw Error("invalid HTTPS host");
         if (sep != std::string::npos) {
             service = authority.substr(sep + 1);
             if (service.empty() || service.size() > 5 || service.front() == '0' ||
                 service.find_first_not_of("0123456789") != std::string::npos ||
-                std::stoi(service) > 65535) throw Error("invalid relay port");
+                std::stoi(service) > 65535) throw Error("invalid HTTPS port");
         }
         canonical = "https://" + (ipv6 ? "[" + host + "]" : host);
         if (service != "443") canonical += ":" + service;
@@ -83,7 +85,7 @@ bool ready(int fd, short events, uint64_t until) {
         pollfd p{fd, events, 0};
         int delay = int(std::min<uint64_t>((until - t + ms - 1) / ms, 60000));
         int rv = poll(&p, 1, delay);
-        if (rv < 0 && errno != EINTR) throw Error("relay poll failed");
+        if (rv < 0 && errno != EINTR) throw Error("HTTPS poll failed");
         if (rv > 0) return true;
     }
 }
@@ -92,7 +94,7 @@ int tcp_connect(const Url& url, uint64_t until) {
     addrinfo hints{}, *result = nullptr;
     hints.ai_socktype = SOCK_STREAM;
     if (getaddrinfo(url.host.c_str(), url.service.c_str(), &hints, &result))
-        throw Error("relay host lookup failed");
+        throw Error("HTTPS host lookup failed");
     std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(result, freeaddrinfo);
     for (auto p = result; p; p = p->ai_next) {
         int fd = socket(p->ai_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -107,7 +109,7 @@ int tcp_connect(const Url& url, uint64_t until) {
         }
         close(fd);
     }
-    throw Error("relay TCP connection failed");
+    throw Error("HTTPS TCP connection failed");
 }
 
 int bio_write(void* fd, const unsigned char* data, size_t len) {
@@ -129,31 +131,25 @@ int random_bytes(void*, unsigned char* data, size_t len) {
     return 0;
 }
 
-} // namespace
-
-struct Relay::Impl {
+struct Https {
     Url url;
     int fd = -1;
     uint64_t timeout;
     mbedtls_ssl_context tls{};
     mbedtls_ssl_config config{};
     mbedtls_x509_crt roots{};
-    std::string input, partial;
-    bool fragmented = false;
-    std::string batch;
-    size_t pos = 0, segment = 0;
-    EndpointId sender;
+    std::string input;
 
-    Impl(const std::string& u, uint32_t timeout_ms) : url(u), timeout(timeout_ms * ms) {
+    Https(const std::string& u, uint32_t timeout_ms) : url(u), timeout(timeout_ms * ms) {
         mbedtls_ssl_init(&tls);
         mbedtls_ssl_config_init(&config);
         mbedtls_x509_crt_init(&roots);
     }
 
-    Impl(const Impl&) = delete;
-    Impl& operator=(const Impl&) = delete;
+    Https(const Https&) = delete;
+    Https& operator=(const Https&) = delete;
 
-    ~Impl() {
+    ~Https() {
         mbedtls_ssl_free(&tls);
         mbedtls_ssl_config_free(&config);
         mbedtls_x509_crt_free(&roots);
@@ -163,7 +159,7 @@ struct Relay::Impl {
     bool retry(int rv, uint64_t until) {
         if (rv == MBEDTLS_ERR_SSL_WANT_READ) return ready(fd, POLLIN, until);
         if (rv == MBEDTLS_ERR_SSL_WANT_WRITE) return ready(fd, POLLOUT, until);
-        if (rv == 0) throw Closed("relay disconnected");
+        if (rv == 0) throw Closed("HTTPS disconnected");
         check(rv);
         return true;
     }
@@ -183,9 +179,9 @@ struct Relay::Impl {
         for (;;) {
             int rv = mbedtls_ssl_handshake(&tls);
             if (!rv) break;
-            if (!retry(rv, until)) throw Timeout("relay handshake timed out");
+            if (!retry(rv, until)) throw Timeout("HTTPS handshake timed out");
         }
-        if (mbedtls_ssl_get_verify_result(&tls)) throw Error("relay certificate rejected");
+        if (mbedtls_ssl_get_verify_result(&tls)) throw Error("HTTPS certificate rejected");
     }
 
     void write(std::string_view bytes) {
@@ -194,7 +190,7 @@ struct Relay::Impl {
             auto ptr = reinterpret_cast<const uint8_t*>(bytes.data());
             int rv = mbedtls_ssl_write(&tls, ptr, bytes.size());
             if (rv > 0) bytes.remove_prefix(size_t(rv));
-            else if (!retry(rv, until)) throw Timeout("relay write timed out");
+            else if (!retry(rv, until)) throw Timeout("HTTPS write timed out");
         }
     }
 
@@ -209,6 +205,97 @@ struct Relay::Impl {
         return true;
     }
 
+    std::string line(uint64_t until, size_t limit) {
+        for (;;) {
+            auto end = input.find("\r\n");
+            if (end != std::string::npos && end <= limit) {
+                auto text = input.substr(0, end);
+                input.erase(0, end + 2);
+                return text;
+            }
+            if (input.size() > limit) throw Error("HTTP line too long");
+            if (!fill(input.size() + 1, until)) throw Timeout("HTTP response timed out");
+        }
+    }
+
+    std::map<std::string, std::string> headers(uint64_t until, bool upgrade) {
+        std::map<std::string, std::string> fields;
+        auto status = line(until, 512);
+        if ((!status.starts_with("HTTP/1.1 ") && !status.starts_with("HTTP/1.0 ")) ||
+            status.size() < 12 || (upgrade ? status.substr(9, 3) != "101" : status[9] != '2'))
+            throw Error("HTTP request refused");
+        for (size_t total = 0; total < 16384;) {
+            auto text = line(until, 16384);
+            if (text.empty()) return fields;
+            total += text.size() + 2;
+            auto colon = text.find(':');
+            if (colon == std::string::npos) throw Error("invalid HTTP header");
+            auto name = lower(text.substr(0, colon));
+            auto value = text.substr(colon + 1);
+            value.erase(0, value.find_first_not_of(" \t"));
+            if (fields.contains(name) && (name == "content-length" || name == "transfer-encoding" ||
+                                       name.starts_with("sec-websocket-")))
+                throw Error("duplicate HTTP header");
+            fields[name] = value;
+        }
+        throw Error("HTTP headers too large");
+    }
+};
+
+size_t bounded_length(std::string_view text, unsigned base) {
+    size_t len = 0;
+    if (text.empty()) throw Error("missing response length");
+    for (char c : text) {
+        auto digit = std::string_view("0123456789abcdef").find(c);
+        if (digit >= base || (len = len * base + digit) > 1072)
+            throw Error("invalid Pkarr response length");
+    }
+    return len;
+}
+
+} // namespace
+
+std::string request_pkarr(const Pkarr& service, const EndpointId& id, std::string_view body) {
+    Https http(service.url, service.timeout_ms);
+    auto until = now() + http.timeout;
+    http.connect_tls(service.ca_bundle, until);
+    std::string request = body.empty() ? "GET " : "PUT ";
+    request += http.url.path + id.z32() + " HTTP/1.1\r\nHost: " + http.url.authority +
+               "\r\nConnection: close\r\n";
+    if (!body.empty())
+        request += "Content-Type: application/octet-stream\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
+    request += "\r\n";
+    if (!body.empty()) request.append(body.data(), body.size());
+    http.write(request);
+    auto fields = http.headers(until, false);
+    if (!body.empty()) return {};
+    if (!fields.contains("transfer-encoding")) {
+        auto len = bounded_length(fields["content-length"], 10);
+        if (!http.fill(len, until)) throw Timeout("Pkarr read timed out");
+        return http.input.substr(0, len);
+    }
+    if (lower(fields["transfer-encoding"]) != "chunked" || fields.contains("content-length"))
+        throw Error("unsupported HTTP transfer encoding");
+    std::string result;
+    for (;;) {
+        auto len = bounded_length(lower(http.line(until, 16)), 16);
+        if (!len) return result;
+        if (len + result.size() > 1072) throw Error("oversize Pkarr response");
+        if (!http.fill(len + 2, until)) throw Timeout("Pkarr read timed out");
+        if (http.input.substr(len, 2) != "\r\n") throw Error("invalid HTTP chunk");
+        result.append(http.input.data(), len);
+        http.input.erase(0, len + 2);
+    }
+}
+
+struct Relay::Impl : Https {
+    using Https::Https;
+    std::string partial;
+    bool fragmented = false;
+    std::string batch;
+    size_t pos = 0, segment = 0;
+    EndpointId sender;
+
     void upgrade(uint64_t until) {
         uint8_t nonce[16], digest[20];
         ptls_minicrypto_random_bytes(nonce, sizeof(nonce));
@@ -218,30 +305,11 @@ struct Relay::Impl {
         write("GET " + url.path + "relay HTTP/1.1\r\nHost: " + url.authority +
               "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
               "Sec-WebSocket-Protocol: iroh-relay-v3\r\nSec-WebSocket-Key: " + key + "\r\n\r\n");
-        while (!input.contains("\r\n\r\n")) {
-            if (input.size() > 16384) throw Error("relay HTTP headers too large");
-            if (!fill(input.size() + 1, until)) throw Timeout("relay upgrade timed out");
-        }
-        if (!input.starts_with("HTTP/1.1 101 ")) throw Error("relay WebSocket upgrade refused");
-        bool accepted = false, protocol = false, upgrade = false, connection = false;
-        size_t start = input.find("\r\n") + 2;
-        for (;;) {
-            auto end = input.find("\r\n", start);
-            if (end == start) break;
-            auto line = input.substr(start, end - start);
-            auto colon = line.find(':');
-            if (colon == std::string::npos) throw Error("invalid relay HTTP header");
-            auto name = lower(line.substr(0, colon));
-            auto value = line.substr(colon + 1);
-            value.erase(0, value.find_first_not_of(" \t"));
-            if (name == "sec-websocket-accept") accepted = value == base64(digest, 20);
-            if (name == "sec-websocket-protocol") protocol = value == "iroh-relay-v3";
-            if (name == "upgrade") upgrade = lower(value) == "websocket";
-            if (name == "connection") connection = lower(value) == "upgrade";
-            start = end + 2;
-        }
-        if (!accepted || !protocol || !upgrade || !connection) throw Error("invalid relay upgrade");
-        input.erase(0, start + 2);
+        auto fields = headers(until, true);
+        if (fields["sec-websocket-accept"] != base64(digest, 20) ||
+            fields["sec-websocket-protocol"] != "iroh-relay-v3" ||
+            lower(fields["upgrade"]) != "websocket" || lower(fields["connection"]) != "upgrade")
+            throw Error("invalid relay upgrade");
     }
 
     void frame(std::string_view payload, unsigned op = 2) {

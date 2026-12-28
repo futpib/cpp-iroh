@@ -24,9 +24,33 @@ async fn relay(cert_path: &str) {
     std::future::pending::<()>().await;
 }
 
+fn discovery(mode: &str, path: &str) {
+    use iroh_dns::{endpoint_info::EndpointInfo, pkarr::SignedPacket};
+    let key = iroh::SecretKey::from_bytes(&[0; 32]);
+    let addr = EndpointAddr::new(key.public())
+        .with_ip_addr("127.0.0.1:33333".parse().unwrap())
+        .with_ip_addr("[::1]:8443".parse().unwrap())
+        .with_relay_url("https://example.org/".parse().unwrap());
+    if mode == "publish" {
+        let packet = EndpointInfo::from(addr.clone())
+            .to_pkarr_signed_packet(&key, 60)
+            .unwrap();
+        std::fs::write(path, packet.to_relay_payload()).unwrap();
+        println!("{} {}", key.public().to_z32(), EndpointTicket::new(addr));
+    } else {
+        let packet =
+            SignedPacket::from_relay_payload(&key.public(), &std::fs::read(path).unwrap()).unwrap();
+        let found = EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
+        assert_eq!(found.into_endpoint_addr(), addr);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = env::args().collect();
+    if matches!(args[1].as_str(), "publish" | "resolve") {
+        return discovery(&args[1], &args[2]);
+    }
     if args[1] == "relay" {
         return relay(&args[2]).await;
     }

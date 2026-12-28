@@ -12,7 +12,7 @@ constexpr std::string_view alphabet = "abcdefghijklmnopqrstuvwxyz234567";
 constexpr std::string_view hex_digits = "0123456789abcdef";
 constexpr size_t max_ticket = 65536;
 
-std::string base32(std::string_view data) {
+std::string base32(std::string_view data, std::string_view symbols = alphabet) {
     std::string out;
     unsigned buffer = 0, bits = 0;
     for (uint8_t c : data) {
@@ -20,10 +20,10 @@ std::string base32(std::string_view data) {
         bits += 8;
         while (bits >= 5) {
             bits -= 5;
-            out += alphabet[(buffer >> bits) & 31];
+            out += symbols[(buffer >> bits) & 31];
         }
     }
-    if (bits) out += alphabet[(buffer << (5 - bits)) & 31];
+    if (bits) out += symbols[(buffer << (5 - bits)) & 31];
     return out;
 }
 
@@ -106,6 +106,11 @@ void canonicalize(std::vector<T>& values) {
 }
 
 } // namespace
+
+std::string EndpointId::z32() const {
+    return base32(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                  "ybndrfg8ejkmcpqxot1uwisza345h769");
+}
 
 std::string EndpointId::hex() const {
     std::string text;

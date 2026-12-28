@@ -1,4 +1,5 @@
 #include "relay.hpp"
+#include "discovery.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -513,6 +514,10 @@ EndpointAddr Endpoint::addr() const {
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
     if (socket_->active) throw Error("endpoint already in use");
     socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
+}
+
+void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl) const {
+    detail::publish(service, socket_->identity, advertised, ttl);
 }
 
 void Endpoint::use_direct() {

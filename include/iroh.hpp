@@ -20,6 +20,7 @@ using Seed = std::array<uint8_t, 32>;
 struct EndpointId {
     std::array<uint8_t, 32> bytes{};
     std::string hex() const;
+    std::string z32() const;
     static EndpointId parse(std::string_view text);
     bool operator==(const EndpointId&) const = default;
 };
@@ -79,6 +80,14 @@ private:
     std::shared_ptr<detail::Session> session_;
 };
 
+// Network requests are made only by an explicit resolve() or publish().
+struct Pkarr {
+    std::string url = "https://dns.iroh.link/pkarr";
+    std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
+    uint32_t timeout_ms = 10000;
+    EndpointAddr resolve(EndpointId id) const;
+};
+
 class Endpoint {
 public:
     // The seed is the same 32 bytes used by iroh::SecretKey::from_bytes.
@@ -90,6 +99,7 @@ public:
     // Select a specific HTTPS home relay for both accepting and dialing.
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
     void use_direct();
+    void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
 
