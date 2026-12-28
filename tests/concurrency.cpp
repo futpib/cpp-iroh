@@ -4,6 +4,36 @@
 #include <iostream>
 #include <thread>
 
+// Keep more than one connection window in flight. A blocked writer on
+// one stream must not prevent the application from reading another.
+static void multiplex(iroh::Connection& c, iroh::Connection& d) {
+    std::vector<iroh::Stream> tx, rx;
+    std::vector<std::thread> writers;
+    for (int i = 0; i < 12; ++i) {
+        tx.push_back(c.open_bi());
+        tx.back().write_all("x");
+        rx.push_back(d.accept_bi());
+        assert(rx.back().read(1) == "x");
+    }
+    for (auto& stream : tx) {
+        writers.emplace_back([stream]() mutable {
+            auto data = std::string(384 * 1024, char(stream.id()));
+            stream.write_all(data);
+            stream.finish();
+            assert(stream.read_to_end(data.size()) == data);
+            stream.wait_sent();
+        });
+    }
+    std::reverse(rx.begin(), rx.end());
+    for (auto& stream : rx) {
+        auto data = stream.read_to_end(384 * 1024);
+        assert(data == std::string(384 * 1024, char(stream.id())));
+        stream.write_all(data);
+        stream.finish();
+    }
+    for (auto& writer : writers) writer.join();
+}
+
 int main() {
     iroh::Endpoint listener({"127.0.0.1", 0}), dialer({"127.0.0.1", 0});
     listener.bind_addr({"::1", 0});
@@ -49,5 +79,11 @@ int main() {
     for (auto& t : clients) t.join();
     std::sort(codes.begin(), codes.end());
     for (size_t i = 0; i < clients.size(); ++i) assert(codes[i] == 10 + i);
+    auto c = dialer.connect(addresses, "first");
+    auto d = listener.accept();
+    multiplex(c, d);
+    c.close();
+    d.wait_closed();
+    std::cout << "Twelve simultaneous streams read in reverse order OK\n";
     std::cout << "Six simultaneous connections, IPv4, IPv6, two ALPNs, independent close codes OK\n";
 }
