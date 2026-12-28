@@ -6,7 +6,7 @@ INCLUDES = -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -
 FLAGS = -Wall -Wextra -Werror -std=c++23
 OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o
 
-.PHONY: all check test reference install clean
+.PHONY: all check check-consumer test reference install clean
 all: build/libiroh.a build/echo
 
 build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch tools/picotls.patch src/mbed_config.h src/dependency-warnings.h
@@ -36,8 +36,10 @@ check: build/unit build/concurrency build/sessions build/streams build/lifecycle
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
 
-test: check build/echo build/peer build/relays build/discovery reference
+check-consumer: build/echo
 	FTLC="$(FTLC)" python3 tests/consumer.py
+
+test: check check-consumer build/peer build/relays build/discovery reference
 	python3 -B tests/relays.py
 	python3 tests/interop.py
 	python3 tests/discovery.py

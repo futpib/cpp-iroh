@@ -13,9 +13,16 @@ def main():
         sp.run(["make", "install", "DESTDIR=", f"PREFIX={prefix}"], check=True)
         shutil.copyfile("examples/echo.cpp", Path(tmp, "app.cpp"))
         compiler = os.environ.get("FTLC", "ftlc")
-        sp.run([compiler, "-std=c++23", "-Wall", "-Wextra", "-Werror", "-g", "-O0",
-                f"-I{prefix}/include", "app.cpp", f"-L{prefix}/lib", "-liroh", "-o", "app"],
-               cwd=tmp, check=True)
+        wrapper = []
+        if os.getenv("IROH_TEST_HIDE_SOURCE"):
+            repo = Path.cwd()
+            wrapper = ["bwrap", "--unshare-user", "--unshare-net", "--ro-bind", "/", "/",
+                       "--dev", "/dev", "--proc", "/proc", "--tmpfs", str(repo),
+                       "--bind", tmp, tmp, "--chdir", tmp, "--"]
+            sp.run([*wrapper, "test", "!", "-e", repo / "include/iroh.hpp"], cwd=tmp, check=True)
+        flags = [compiler, "-std=c++23", "-Wall", "-Wextra", "-Werror", f"-I{prefix}/include"]
+        libs = [f"-L{prefix}/lib", "-liroh"]
+        sp.run([*wrapper, *flags, "-g", "-O0", "app.cpp", *libs, "-o", "app"], cwd=tmp, check=True)
         with sp.Popen(["./app"], cwd=tmp, stdout=sp.PIPE, text=True) as server:
             try:
                 ticket = server.stdout.readline().strip()
@@ -26,7 +33,33 @@ def main():
             finally:
                 if server.poll() is None:
                     server.kill()
-        print("Standalone FTLC consumer OK")
+
+        Path(tmp, "server.cpp").write_text("""#include <iroh.hpp>
+iroh::Endpoint listen_local() {
+    iroh::Endpoint server({"127.0.0.1", 0});
+    server.listen({"consumer"});
+    return server;
+}
+""")
+        Path(tmp, "client.cpp").write_text("""#include <iroh.hpp>
+#include <cassert>
+iroh::Endpoint listen_local();
+int main() {
+    auto server = listen_local();
+    iroh::Endpoint client({"127.0.0.1", 0});
+    auto c = client.connect(server.addr(), "consumer");
+    auto d = server.accept();
+    c.send_datagram("from client.cpp");
+    assert(d.read_datagram() == "from client.cpp");
+    server.close(19);
+    c.wait_closed();
+    assert(c.close_code() == 19);
+}
+""")
+        sp.run([*wrapper, *flags, "-c", "server.cpp", "client.cpp"], cwd=tmp, check=True)
+        sp.run([*wrapper, *flags, "client.o", "server.o", *libs, "-o", "client"], cwd=tmp, check=True)
+        sp.run([*wrapper, "./client"], cwd=tmp, check=True, timeout=15)
+        print("Standalone and multi-file FTLC consumers OK")
 
 
 if __name__ == "__main__":
