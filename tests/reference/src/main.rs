@@ -117,6 +117,38 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
     }
 }
 
+async fn controls(c: &iroh::endpoint::Connection, serve: bool) {
+    use iroh::endpoint::{ConnectionError, ReadError};
+    if serve {
+        let mut stream = c.accept_uni().await.unwrap();
+        let mut byte = [0];
+        stream.read_exact(&mut byte).await.unwrap();
+        assert_eq!(&byte, b"s");
+        stream.stop(57u32.into()).unwrap();
+        let mut reset = c.accept_uni().await.unwrap();
+        assert!(
+            matches!(reset.read(&mut byte).await, Err(ReadError::Reset(code)) if code == 4242u32.into())
+        );
+        let mut next = c.accept_uni().await.unwrap();
+        assert_eq!(next.read_to_end(2).await.unwrap(), b"ok");
+        c.send_datagram(b"done".to_vec().into()).unwrap();
+        assert!(
+            matches!(c.closed().await, ConnectionError::ApplicationClosed(e)
+             if e.error_code == 65537u32.into() && e.reason.as_ref() == b"test\0complete")
+        );
+    } else {
+        let mut stream = c.open_uni().await.unwrap();
+        stream.write_all(b"s").await.unwrap();
+        assert_eq!(stream.stopped().await.unwrap(), Some(57u32.into()));
+        c.open_uni().await.unwrap().reset(4242u32.into()).unwrap();
+        let mut next = c.open_uni().await.unwrap();
+        next.write_all(b"ok").await.unwrap();
+        next.finish().unwrap();
+        assert_eq!(c.read_datagram().await.unwrap().as_ref(), b"done");
+        c.close(65537u32.into(), b"test\0complete");
+    }
+}
+
 async fn sessions(ep: &Endpoint, args: &[String], alpn: &[u8]) {
     use iroh::endpoint::ZeroRttStatus;
     let mut peer = None;
@@ -279,6 +311,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_CONTROL").is_some() {
+                return controls(&c, true).await;
+            }
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             let data = rx.read_to_end(4 << 20).await.unwrap();
             tx.write_all(&data).await.unwrap();
@@ -303,6 +338,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_CONTROL").is_some() {
+                return controls(&c, false).await;
+            }
             let (mut tx, mut rx) = c.open_bi().await.unwrap();
             let data: Vec<u8> = (0..1_048_576).map(|i| i as u8).collect();
             tx.write_all(&data).await.unwrap();

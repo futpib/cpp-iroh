@@ -43,6 +43,12 @@ auto second = ep.accept();
 
 Dispatch each connection to an application thread or handle them sequentially. `connection.alpn()` identifies the negotiated protocol. The single-protocol convenience overload `accept(alpn, expected_id)` configures the listener before waiting. Use a consistent listener configuration while accepting concurrently. Each call times out independently. See [the concurrency test](tests/concurrency.cpp) for a runnable example.
 
+## Streams and shutdown
+
+`write_all` queues data with bounded buffering. Call `finish()` to send FIN, then `wait_sent()` to wait for transport acknowledgment. If the application needs to know that the recipient processed a request, wait for an application response. On a bidirectional stream, finishing or canceling one direction leaves the other direction usable.
+
+Use `stream.reset(code)` to abort a send and `stream.stop(code)` to cancel a receive. A peer reset raises `iroh::StreamReset` on reads. A peer stop raises `iroh::StreamStopped` on writes or when waiting for delivery. Both expose the peer's `code`. Use `connection.close(code, reason)` for an application close. Codes are unsigned 62-bit integers and the local close reason can contain up to 1024 bytes. After `wait_closed()`, inspect `close_code()` and `close_reason()`.
+
 ## Resuming a session
 
 Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction and a ten-minute lifetime. Call `ep.clear_sessions()` to forget them. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.

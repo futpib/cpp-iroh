@@ -1,6 +1,34 @@
 --- a/frames.c
 +++ b/frames.c
-@@ -7262,6 +7262,30 @@
+@@ -4614,6 +4614,7 @@
+             (bytes = picoquic_frames_fixed_skip(bytes, bytes_max, reason_length)) != NULL &&
+             cnx->remote_error_reason == NULL) {
+             cnx->remote_error_reason = picoquic_string_create((char*)first_byte, (size_t)reason_length);
++            if (cnx->remote_error_reason != NULL) cnx->remote_reason_length = (size_t)reason_length;
+         }
+     }
+
+@@ -4644,7 +4645,10 @@
+
+     if ((bytes = picoquic_frames_uint8_encode(bytes, bytes_max, picoquic_frame_type_application_close)) != NULL &&
+         (bytes = picoquic_frames_varint_encode(bytes, bytes_max, cnx->application_error)) != NULL &&
+-        (bytes = picoquic_frames_charz_encode(bytes, bytes_max, cnx->local_error_reason)) != NULL) {
++        (bytes = cnx->application_reason_length == 0 ?
++            picoquic_frames_charz_encode(bytes, bytes_max, cnx->local_error_reason) :
++            picoquic_frames_length_data_encode(bytes, bytes_max, cnx->application_reason_length,
++                                               (const uint8_t*)cnx->local_error_reason)) != NULL) {
+         *is_pure_ack = 0;
+     }
+     else {
+@@ -4665,6 +4669,7 @@
+             (bytes = picoquic_frames_fixed_skip(bytes, bytes_max, reason_length)) != NULL &&
+             cnx->remote_error_reason == NULL) {
+             cnx->remote_error_reason = picoquic_string_create((char*)first_byte, (size_t)reason_length);
++            if (cnx->remote_error_reason != NULL) cnx->remote_reason_length = (size_t)reason_length;
+         }
+     }
+
+@@ -7262,6 +7267,30 @@
                              bytes = picoquic_decode_bdp_frame(cnx, bytes, bytes_max, current_time, addr_from, path_x);
                              ack_needed = 1;
                              break;
@@ -31,7 +59,7 @@
                          case picoquic_frame_type_observed_address_v4:
                          case picoquic_frame_type_observed_address_v6:
                              is_path_probing_frame = 1;
-@@ -7581,6 +7605,14 @@
+@@ -7581,6 +7610,14 @@
                      bytes = picoquic_skip_retire_connection_id_frame(bytes_before_type, bytes_max, 1);
                      *pure_ack = 0;
                      break;
@@ -155,6 +183,19 @@
      picoquic_stream_data_cb_fn default_callback_fn;
      void* default_callback_ctx;
      struct st_picomask_ctx_t* picomask_ctx;
+@@ -1426,10 +1426,12 @@
+     uint64_t application_error;
+     uint64_t local_error;
+     char const * local_error_reason;
++    size_t application_reason_length;
+     uint64_t remote_application_error;
+     uint64_t remote_error;
+     uint64_t offending_frame_type;
+     char * remote_error_reason;
++    size_t remote_reason_length;
+     uint16_t retry_token_length;
+     uint8_t * retry_token;
+
 --- a/picoquic_ptls_minicrypto.c
 +++ b/picoquic_ptls_minicrypto.c
 @@ -34,14 +34,6 @@

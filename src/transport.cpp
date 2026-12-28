@@ -29,6 +29,10 @@ uint64_t now() {
 
 namespace {
 
+void validate_code(uint64_t code) {
+    if (code >= (1ULL << 62)) throw Error("QUIC application error code exceeds 62 bits");
+}
+
 void validate_alpn(std::string_view name) {
     if (name.empty() || name.size() > 255)
         throw Error("ALPN must contain 1 to 255 bytes");
@@ -50,9 +54,14 @@ struct Flow {
     std::string received;
     bool fin = false;
     bool finished = false;
-    bool reset = false;
-    bool stopped = false;
+    bool cancelled = false;
+    bool released = false;
+    std::optional<uint64_t> reset, stopped;
     bool accepted = false;
+    size_t offset = 0;
+    size_t credit = 0;
+
+    size_t available() const { return received.size() - offset; }
 };
 
 struct State {
@@ -71,7 +80,7 @@ struct State {
     bool closed = false;
     bool announced = false;
     uint64_t code = 0;
-    std::string error;
+    std::string error, reason;
     std::map<uint64_t, std::shared_ptr<Flow>> flows;
     std::deque<uint64_t> incoming[2];
     std::deque<std::string> datagrams;
@@ -86,9 +95,26 @@ struct State {
 
     void retire(uint64_t id, Flow& f) {
         if (!f.accepted) return;
-        bool done = (id & 2) ? (local(id) ? f.finished : f.fin || f.reset)
-                             : (f.fin || f.reset) && f.finished;
+        bool sent = f.cancelled || f.stopped || f.released;
+        bool done = (id & 2) ? (local(id) ? sent : f.fin || f.reset)
+                             : (f.fin || f.reset) && sent;
         if (done) flows.erase(id);
+    }
+
+    // The lifetime count includes data discarded by RESET_STREAM. Measure
+    // only pending writes so cancellation cannot starve unrelated streams.
+    size_t send_capacity(uint64_t id) const {
+        size_t total = 0, own = 0;
+        for (auto stream = picoquic_first_stream(conn); stream; stream = picoquic_next_stream(stream)) {
+            if (stream->reset_requested) continue;
+            for (auto p = stream->send_queue; p; p = p->next_stream_data) {
+                auto len = size_t(p->length - p->offset);
+                total += len;
+                if (stream->stream_id == id) own += len;
+                if (total >= 8 * window || own >= window) return 0;
+            }
+        }
+        return std::min(window - own, 8 * window - total);
     }
 
     int stream(uint64_t id, uint8_t* bytes, size_t len, picoquic_call_back_event_t event) {
@@ -102,13 +128,14 @@ struct State {
         }
         auto& f = *entry;
         if (event == picoquic_callback_stop_sending) {
-            f.stopped = true;
+            auto stream = picoquic_find_stream(conn, id);
+            f.stopped = stream ? stream->remote_stop_error : 0;
             f.finished = true;
-            picoquic_reset_stream(conn, id, 0);
+            picoquic_reset_stream(conn, id, *f.stopped);
         } else if (event == picoquic_callback_stream_reset) {
-            f.reset = true;
+            f.reset = picoquic_get_remote_stream_error(conn, id);
         } else {
-            if (len > window - f.received.size()) return -1;
+            if (len > window - f.available()) return -1;
             if (len) f.received.append(reinterpret_cast<char*>(bytes), len);
             if (event == picoquic_callback_stream_fin) f.fin = true;
             else picoquic_set_app_flow_control(conn, id, 1);
@@ -311,11 +338,18 @@ struct Socket {
             if (!s->closed) {
                 s->closed = true;
                 s->code = picoquic_get_application_error(c);
+                if (c->remote_error_reason) s->reason.assign(c->remote_error_reason, c->remote_reason_length);
                 if (!s->ready) {
                     s->error = "Iroh handshake failed (local " + std::to_string(picoquic_get_local_error(c)) +
                                ", remote " + std::to_string(picoquic_get_remote_error(c)) + ")";
                     self.announce(s);
                 }
+            }
+            break;
+        case picoquic_callback_stream_released:
+            if (auto it = s->flows.find(id); it != s->flows.end()) {
+                it->second->released = true;
+                s->retire(id, *it->second);
             }
             break;
         case picoquic_callback_stream_data:
@@ -566,13 +600,20 @@ struct Session {
     Session(std::shared_ptr<Socket> s, std::shared_ptr<State> c)
         : socket(std::move(s)), state(std::move(c)) {}
 
-    void close(uint64_t code) {
+    void close(uint64_t code, std::string_view reason = {}) {
+        validate_code(code);
+        if (reason.size() > 1024) throw Error("close reason exceeds 1024 bytes");
         std::lock_guard guard(socket->mutex);
         if (state->closed) return;
         state->closed = true;
         state->code = code;
-        if (state->conn) picoquic_close(state->conn, code);
+        state->reason = std::string(reason);
+        if (state->conn) {
+            state->conn->application_reason_length = state->reason.size();
+            picoquic_close_ex(state->conn, code, state->reason.c_str());
+        }
         socket->wake();
+        socket->changed.notify_all();
     }
 
     ~Session() { close(0); }
@@ -779,7 +820,7 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
                 request->size() <= c->remote_parameters.initial_max_stream_data_bidi_remote &&
                 request->size() <= c->maxdata_remote) {
                 auto data = reinterpret_cast<const uint8_t*>(request->data());
-                if (picoquic_add_to_stream(c, 0, data, request->size(), 1)) throw Error("early data queue failed");
+                if (picoquic_add_to_stream_with_ctx(c, 0, data, request->size(), 1, s.get())) throw Error("early data queue failed");
                 auto flow = std::make_shared<detail::Flow>();
                 flow->finished = true;
                 s->flows[0] = std::move(flow);
@@ -934,7 +975,12 @@ uint64_t Connection::close_code() const {
     return session_->state->code;
 }
 
-void Connection::close(uint64_t code) { session_->close(code); }
+std::string Connection::close_reason() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->reason;
+}
+
+void Connection::close(uint64_t code, std::string_view reason) { session_->close(code, reason); }
 
 Stream::Stream(std::shared_ptr<detail::Session> session, int64_t id)
     : session_(std::move(session)), flow_(session_->state->flows.at(id)), id_(id) {
@@ -950,12 +996,14 @@ void Stream::write_all(std::string_view data) {
     auto until = sock.deadline();
     do {
         s.check();
-        if (flow_->finished || flow_->stopped) throw Error("stream is not writable");
-        if (s.conn->nb_bytes_queued > picoquic_get_data_sent(s.conn) + detail::window) {
+        if (flow_->stopped) throw StreamStopped(*flow_->stopped);
+        if (flow_->finished) throw Error("stream is not writable");
+        auto capacity = s.send_capacity(id_);
+        if (!capacity && !data.empty()) {
             sock.wait(lock, until);
             continue;
         }
-        size_t len = std::min<size_t>(65536, data.size());
+        size_t len = std::min<size_t>({65536, capacity, data.size()});
         if (len && picoquic_add_to_stream(s.conn, id_, reinterpret_cast<const uint8_t*>(data.data()), len, 0))
             throw Error("stream write failed");
         data.remove_prefix(len);
@@ -968,30 +1016,51 @@ void Stream::finish() {
     auto& s = *session_->state;
     s.check();
     if ((id_ & 2) && !s.local(id_)) throw Error("receive-only stream");
-    if (flow_->finished || picoquic_add_to_stream(s.conn, id_, nullptr, 0, 1))
+    if (flow_->stopped) throw StreamStopped(*flow_->stopped);
+    if (flow_->finished || picoquic_add_to_stream_with_ctx(s.conn, id_, nullptr, 0, 1, &s))
         throw Error("stream is not writable");
     flow_->finished = true;
     s.retire(id_, *flow_);
     session_->socket->wake();
 }
 
+void Stream::wait_sent() {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    auto until = sock.deadline();
+    for (;;) {
+        if (flow_->stopped) throw StreamStopped(*flow_->stopped);
+        if (flow_->cancelled || !flow_->finished) throw Error("finish the stream before waiting for delivery");
+        if (flow_->released) return;
+        s.check();
+        auto stream = picoquic_find_stream(s.conn, id_);
+        if (!stream || (stream->fin_sent && picoquic_check_sack_list(&stream->sack_list, 0, stream->sent_offset))) return;
+        sock.wait(lock, until);
+    }
+}
+
 void Stream::reset(uint64_t code) {
+    detail::validate_code(code);
     std::lock_guard guard(session_->socket->mutex);
     auto& s = *session_->state;
     s.check();
     if ((id_ & 2) && !s.local(id_)) throw Error("receive-only stream");
     if (picoquic_reset_stream(s.conn, id_, code)) throw Error("cannot reset stream");
-    flow_->finished = true;
+    flow_->finished = flow_->cancelled = true;
     s.retire(id_, *flow_);
     session_->socket->wake();
 }
 
 void Stream::stop(uint64_t code) {
+    detail::validate_code(code);
     std::lock_guard guard(session_->socket->mutex);
     auto& s = *session_->state;
     s.check();
     if ((id_ & 2) && s.local(id_)) throw Error("send-only stream");
     if (picoquic_stop_sending(s.conn, id_, code)) throw Error("cannot stop stream");
+    if (flow_->finished && !flow_->cancelled && !flow_->stopped)
+        picoquic_set_app_stream_ctx(s.conn, id_, &s);
     session_->socket->wake();
 }
 
@@ -1003,15 +1072,20 @@ std::string Stream::read(size_t max_bytes) {
     if ((id_ & 2) && s.local(id_)) throw Error("send-only stream");
     auto& f = *flow_;
     auto until = sock.deadline();
-    while (f.received.empty() && !f.fin && !f.reset) {
+    while (!f.available() && !f.fin && !f.reset) {
         s.check();
         sock.wait(lock, until);
     }
-    if (f.reset) throw Error("stream reset");
-    auto data = f.received.substr(0, max_bytes);
-    f.received.erase(0, data.size());
-    if (!f.fin && !s.closed) {
-        picoquic_open_flow_control(s.conn, id_, detail::window - f.received.size());
+    if (f.reset) throw StreamReset(*f.reset);
+    auto data = f.received.substr(f.offset, max_bytes);
+    f.offset += data.size();
+    f.credit += data.size();
+    if (f.offset == f.received.size() || f.offset >= detail::window / 4) {
+        f.received.erase(0, f.offset);
+        f.offset = 0;
+    }
+    if (!f.fin && !s.closed && f.credit >= detail::window / 4) {
+        if (!picoquic_open_flow_control(s.conn, id_, detail::window - f.available())) f.credit = 0;
         sock.wake();
     }
     return data;

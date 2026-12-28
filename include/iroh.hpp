@@ -15,6 +15,14 @@ namespace iroh {
 struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
 struct Timeout : Error { using Error::Error; };
 struct Closed : Error { using Error::Error; };
+struct StreamReset : Error {
+    explicit StreamReset(uint64_t value) : Error("stream reset by peer"), code(value) {}
+    uint64_t code;
+};
+struct StreamStopped : Error {
+    explicit StreamStopped(uint64_t value) : Error("peer stopped reading"), code(value) {}
+    uint64_t code;
+};
 
 using Seed = std::array<uint8_t, 32>;
 
@@ -69,6 +77,7 @@ public:
     int64_t id() const { return id_; }
     void write_all(std::string_view data);
     void finish();
+    void wait_sent();
     void reset(uint64_t code = 0);
     void stop(uint64_t code = 0);
     // An empty read means the peer sent FIN.
@@ -105,7 +114,8 @@ public:
     void wait_closed();
     bool is_closed() const;
     uint64_t close_code() const;
-    void close(uint64_t code = 0);
+    std::string close_reason() const;
+    void close(uint64_t code = 0, std::string_view reason = {});
 
 private:
     friend class Endpoint;

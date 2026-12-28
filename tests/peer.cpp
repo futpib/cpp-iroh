@@ -64,6 +64,33 @@ static void echo(iroh::Connection c) {
     c.wait_closed();
 }
 
+static void controls(iroh::Connection c, bool serve) {
+    constexpr auto reason = "test\0complete"sv;
+    if (serve) {
+        auto stream = c.accept_uni();
+        check(stream.read(1) == "s");
+        stream.stop(57);
+        auto reset = c.accept_uni();
+        try { reset.read(1); throw iroh::Error("missing reset"); }
+        catch (const iroh::StreamReset& e) { check(e.code == 4242); }
+        check(c.accept_uni().read_to_end(2) == "ok");
+        c.send_datagram("done");
+        c.wait_closed();
+        check(c.close_code() == 65537 && c.close_reason() == reason);
+    } else {
+        auto stream = c.open_uni();
+        try { stream.write_all(std::string(4 << 20, 's')); throw iroh::Error("missing stop"); }
+        catch (const iroh::StreamStopped& e) { check(e.code == 57); }
+        c.open_uni().reset(4242);
+        auto next = c.open_uni();
+        next.write_all("ok");
+        next.finish();
+        next.wait_sent();
+        check(c.read_datagram() == "done");
+        c.close(65537, reason);
+    }
+}
+
 static void sessions(iroh::Endpoint& ep, const char* ticket, std::string_view alpn) {
     std::optional<iroh::EndpointId> identity;
     for (int round = 0; round < 3; ++round) {
@@ -173,7 +200,9 @@ int main(int argc, char** argv) {
             check(direct && relay);
             std::cerr << "C++ direct path validated, relay in reserve\n";
         }
-        if (serve) {
+        if (std::getenv("IROH_TEST_CONTROL")) {
+            controls(c, serve);
+        } else if (serve) {
             echo(c);
         } else {
             std::string data;

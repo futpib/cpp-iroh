@@ -217,6 +217,10 @@ if __name__ == "__main__":
         exchange(RUST, CPP, "127.0.0.1", silent)
         assert len(silent.recv(1500)) >= 1200
         print("Reached Rust peer after silent first address", flush=True)
+    with patch.dict(os.environ, IROH_TEST_CONTROL="1"):
+        print("Testing STOP_SENDING, RESET_STREAM and binary application close", flush=True)
+        exchange(RUST, CPP, "127.0.0.1")
+        exchange(CPP, RUST, "127.0.0.1")
     with patch.dict(os.environ, IROH_TEST_SESSIONS="1"):
         print("Testing TLS resumption and 0-RTT in both directions", flush=True)
         exchange(RUST, CPP, "127.0.0.1")

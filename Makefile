@@ -26,10 +26,11 @@ build/echo: examples/echo.cpp build/libiroh.a
 build/%: tests/%.cpp build/libiroh.a
 	$(FTLC) $(FLAGS) -Iinclude $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions
+check: build/unit build/concurrency build/sessions build/streams
 	./build/unit
 	./build/concurrency
 	./build/sessions
+	./build/streams
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
