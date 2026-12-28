@@ -49,6 +49,8 @@ Dispatch each connection to an application thread or handle them sequentially. `
 
 Use `stream.reset(code)` to abort a send and `stream.stop(code)` to cancel a receive. A peer reset raises `iroh::StreamReset` on reads. A peer stop raises `iroh::StreamStopped` on writes or when waiting for delivery. Both expose the peer's `code`. Use `connection.close(code, reason)` for an application close. Codes are unsigned 62-bit integers and the local close reason can contain up to 1024 bytes. After `wait_closed()`, inspect `close_code()` and `close_reason()`.
 
+Call `ep.close(code, reason)` to stop accepting, interrupt pending dials and blocked reads, and close all connections on a shared endpoint. It waits up to three seconds for QUIC to drain, or less if the endpoint timeout is shorter, then releases its UDP sockets and shuts down relay workers. Network operations on closed handles throw `iroh::Closed`. Check `ep.is_closed()` from other threads. Dropping the last handle without calling `close` skips the drain wait.
+
 ## Resuming a session
 
 Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction and a ten-minute lifetime. Call `ep.clear_sessions()` to forget them. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.

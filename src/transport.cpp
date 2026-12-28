@@ -33,6 +33,11 @@ void validate_code(uint64_t code) {
     if (code >= (1ULL << 62)) throw Error("QUIC application error code exceeds 62 bits");
 }
 
+void validate_close(uint64_t code, std::string_view reason) {
+    validate_code(code);
+    if (reason.size() > 1024) throw Error("close reason exceeds 1024 bytes");
+}
+
 void validate_alpn(std::string_view name) {
     if (name.empty() || name.size() > 255)
         throw Error("ALPN must contain 1 to 255 bytes");
@@ -91,6 +96,17 @@ struct State {
         if (auth.failure) throw Error(auth.failure);
         if (!error.empty()) throw Error(error);
         if (closed || !conn) throw Closed("connection closed");
+    }
+
+    void close(uint64_t app_code, std::string_view message) {
+        if (closed) return;
+        closed = true;
+        code = app_code;
+        reason = std::string(message);
+        if (conn) {
+            conn->application_reason_length = reason.size();
+            picoquic_close_ex(conn, code, reason.c_str());
+        }
     }
 
     bool local(uint64_t id) const { return (id & 1) != client; }
@@ -156,9 +172,10 @@ struct Socket {
     UdpPort* receiving = nullptr;
     NetAddr relay_local{{"fd69:726f:6800::", 1}};
     Fd wake_read, wake_write;
-    std::mutex mutex;
+    std::mutex mutex, shutdown_mutex;
     std::condition_variable changed;
     std::thread worker;
+    bool closing = false;
     bool stopping = false;
     std::string failure;
     uint32_t timeout = 10000;
@@ -186,6 +203,7 @@ struct Socket {
 
         auto q = engine.get();
         configure_tls(q, identity);
+        picoquic_enforce_client_only(q, 1);
         picoquic_set_alpn_select_fn_v2(q, select_protocol);
         picoquic_set_cnx_deleted_callback(q, deleted, this);
         picoquic_set_default_pmtud_policy(q, picoquic_pmtud_blocked);
@@ -215,12 +233,44 @@ struct Socket {
     }
 
     ~Socket() {
+        if (!worker.joinable()) return;
         {
             std::lock_guard guard(mutex);
             stopping = true;
             wake();
         }
         worker.join();
+    }
+
+    void close(uint64_t code, std::string_view reason) {
+        validate_close(code, reason);
+        std::lock_guard shutdown(shutdown_mutex);
+        if (!worker.joinable()) return;
+        Lock lock(mutex);
+        closing = true;
+        picoquic_enforce_client_only(engine.get(), 1);
+        pending.clear();
+        for (auto& [c, s] : sessions) s->close(code, reason);
+        changed.notify_all();
+        wake();
+        // Keep servicing the QUIC draining period while other callers see Closed.
+        changed.wait_for(lock, Millis(std::min(timeout, 3000u)),
+                         [this] { return sessions.empty() || !failure.empty(); });
+        stopping = true;
+        wake();
+        lock.unlock();
+        worker.join();
+        lock.lock();
+        engine.reset();
+        tickets.clear();
+        for (auto& port : sockets.ports) port->fd.reset();
+        auto retired = std::move(links);
+        lock.unlock();
+    }
+
+    void ensure_open() const {
+        if (closing) throw Closed("endpoint closed");
+        check();
     }
 
     void wake() {
@@ -242,11 +292,13 @@ struct Socket {
     }
 
     void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer) {
+        ensure_open();
         for (auto& name : alpns) validate_alpn(name);
         if (peer && *peer == identity.id) throw Error("cannot connect to self");
         protocols = alpns;
         pin = peer;
         picoquic_enforce_client_only(engine.get(), protocols.empty());
+        changed.notify_all();
         wake();
     }
 
@@ -290,7 +342,7 @@ struct Socket {
     }
 
     void announce(const std::shared_ptr<State>& s) {
-        if (s->client || s->announced) return;
+        if (closing || s->client || s->announced) return;
         s->announced = true;
         if (pending.size() >= 64) {
             if (s->conn && !s->closed) picoquic_close(s->conn, 1);
@@ -381,6 +433,7 @@ struct Socket {
     }
 
     void configure_relays(const std::vector<RelayConfig>& configs, bool automatic_mode) {
+        ensure_open();
         if (!sessions.empty()) throw Error("endpoint already in use");
         std::vector<std::unique_ptr<RelayLink>> next;
         for (auto config : configs) {
@@ -580,8 +633,8 @@ struct Socket {
                 char tokens[256];
                 while (::read(wake_read.value, tokens, sizeof(tokens)) > 0) {}
                 uint64_t next_probe = UINT64_MAX;
-                if (!stopping) {
-                    receive();
+                if (!stopping) receive();
+                if (!stopping && !closing) {
                     for (auto& link : links) {
                         if (auto q = link->discovery()) {
                             auto port = sockets.find(q->family());
@@ -645,17 +698,10 @@ struct Session {
         : socket(std::move(s)), state(std::move(c)) {}
 
     void close(uint64_t code, std::string_view reason = {}) {
-        validate_code(code);
-        if (reason.size() > 1024) throw Error("close reason exceeds 1024 bytes");
+        validate_close(code, reason);
         std::lock_guard guard(socket->mutex);
         if (state->closed) return;
-        state->closed = true;
-        state->code = code;
-        state->reason = std::string(reason);
-        if (state->conn) {
-            state->conn->application_reason_length = state->reason.size();
-            picoquic_close_ex(state->conn, code, state->reason.c_str());
-        }
+        state->close(code, reason);
         socket->wake();
         socket->changed.notify_all();
     }
@@ -690,6 +736,13 @@ namespace iroh {
 Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
     : socket_(std::make_shared<detail::Socket>(std::move(bind), seed)) {}
 
+void Endpoint::close(uint64_t code, std::string_view reason) { socket_->close(code, reason); }
+
+bool Endpoint::is_closed() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->closing;
+}
+
 EndpointId Endpoint::id() const { return socket_->identity.id; }
 Address Endpoint::local_addr() const {
     std::lock_guard guard(socket_->mutex);
@@ -698,6 +751,7 @@ Address Endpoint::local_addr() const {
 
 Address Endpoint::bind_addr(Address address) {
     std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
     auto bound = socket_->add_bind(address);
     socket_->wake();
     return bound;
@@ -737,6 +791,7 @@ std::optional<Address> Endpoint::observed_addr() const {
 
 void Endpoint::network_change() {
     std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
     for (auto& link : socket_->links)
         if (auto q = link->discovery()) q->refresh();
     socket_->wake();
@@ -744,6 +799,7 @@ void Endpoint::network_change() {
 
 void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
     std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
     std::vector<Address> candidates;
     for (auto& port : socket_->sockets.ports)
         if (!port->wildcard()) candidates.push_back(port->bound);
@@ -761,6 +817,10 @@ void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
 }
 
 void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl) const {
+    {
+        std::lock_guard guard(socket_->mutex);
+        socket_->ensure_open();
+    }
     detail::publish(service, socket_->identity, advertised, ttl);
 }
 
@@ -772,6 +832,7 @@ void Endpoint::use_direct() {
 void Endpoint::set_timeout(uint32_t milliseconds) {
     if (!milliseconds) throw Error("timeout must be positive");
     std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
     socket_->timeout = milliseconds;
 }
 
@@ -794,17 +855,28 @@ Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> pee
 Connection Endpoint::accept() {
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
-    if (sock.protocols.empty()) throw Error("call listen before accepting connections");
     auto until = sock.deadline();
-    while (sock.pending.empty()) sock.wait(lock, until);
+    for (;;) {
+        sock.ensure_open();
+        if (sock.protocols.empty()) throw Error("call listen before accepting connections");
+        if (!sock.pending.empty()) break;
+        sock.wait(lock, until);
+    }
     auto s = sock.pending.front();
     sock.pending.pop_front();
     s->check();
+    if ((sock.pin && s->auth.peer != *sock.pin) ||
+        std::find(sock.protocols.begin(), sock.protocols.end(), s->alpn) == sock.protocols.end()) {
+        s->close(1, {});
+        sock.wake();
+        throw Error("pending peer no longer matches the listener");
+    }
     return Connection(std::make_shared<detail::Session>(socket_, s));
 }
 
 void Endpoint::set_accept_0rtt(bool enabled) {
     std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
     picoquic_set_accept_0rtt(socket_->engine.get(), enabled);
 }
 
@@ -838,7 +910,7 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
     if (remote.id == id()) throw Error("cannot connect to self");
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
-    sock.check();
+    sock.ensure_open();
     struct Target {
         detail::NetAddr addr;
         std::optional<size_t> relay;

@@ -90,9 +90,10 @@ int main(int argc, char** argv) {
         assert(tx.read_to_end(4) == "done");
         verify(c, first);
         verify(d, first);
-        c.close(42);
+        b.close(42, "done");
+        assert(b.is_closed());
         d.wait_closed();
-        assert(d.close_code() == 42);
+        assert(d.close_code() == 42 && d.close_reason() == "done");
         std::cout << "same stream survived both outages" << std::endl;
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;

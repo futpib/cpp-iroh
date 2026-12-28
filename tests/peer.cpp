@@ -120,7 +120,7 @@ static void echo(iroh::Connection c, iroh::Endpoint ep) {
     c.wait_closed();
 }
 
-static void controls(iroh::Connection c, bool serve) {
+static void controls(iroh::Endpoint& ep, iroh::Connection c, bool serve) {
     constexpr auto reason = "test\0complete"sv;
     if (serve) {
         auto stream = c.accept_uni();
@@ -143,7 +143,8 @@ static void controls(iroh::Connection c, bool serve) {
         next.finish();
         next.wait_sent();
         check(c.read_datagram() == "done");
-        c.close(65537, reason);
+        ep.close(65537, reason);
+        check(ep.is_closed() && c.is_closed());
     }
 }
 
@@ -261,7 +262,7 @@ int main(int argc, char** argv) {
             std::cerr << "C++ direct path validated, relay in reserve\n";
         }
         if (std::getenv("IROH_TEST_CONTROL")) {
-            controls(c, serve);
+            controls(ep, c, serve);
         } else if (serve) {
             echo(c, ep);
         } else {

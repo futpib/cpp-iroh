@@ -142,6 +142,8 @@ public:
     std::vector<Address> bound_sockets() const;
     EndpointAddr addr() const;
     void set_timeout(uint32_t milliseconds);
+    void close(uint64_t code = 0, std::string_view reason = {});
+    bool is_closed() const;
     // Select a specific HTTPS home relay for both accepting and dialing.
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
     // Prefer UDP, choose among trusted relays, and exchange candidates with peers.

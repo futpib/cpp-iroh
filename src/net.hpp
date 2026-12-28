@@ -21,7 +21,11 @@ struct Fd {
     int value = -1;
     Fd() = default;
     Fd(const Fd&) = delete;
-    ~Fd() { if (value >= 0) ::close(value); }
+    ~Fd() { reset(); }
+    void reset() {
+        if (value >= 0) ::close(value);
+        value = -1;
+    }
 };
 
 struct NetAddr {
