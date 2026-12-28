@@ -51,7 +51,7 @@ clean:
 	rm -rf build tests/reference/target
 
 CHECKOUT = build/reference/target/debug/iroh-reference
-.PHONY: test-checkout reference-checkout test-nat
+.PHONY: test-checkout reference-checkout test-nat test-churn
 reference-checkout:
 	bash tests/checkout.sh
 
@@ -62,3 +62,6 @@ test-checkout: check build/peer build/relays build/discovery reference-checkout
 
 test-nat: build/peer reference-checkout
 	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/nat.py
+
+test-churn: build/relay_churn reference-checkout
+	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py --churn

@@ -184,9 +184,12 @@ struct Socket {
     struct RelayPeer {
         EndpointId id;
         size_t index;
+        bool retained = false;
     };
     std::vector<std::unique_ptr<RelayLink>> links;
     std::map<uint16_t, RelayPeer> relay_peers;
+    std::map<std::array<uint8_t, 32>, uint16_t> relay_ports;
+    uint16_t next_port = 10240;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
     std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
@@ -452,6 +455,7 @@ struct Socket {
         if (!next.empty() && !available) throw Error("no available relay: " + last);
         links = std::move(next);
         relay_peers.clear();
+        relay_ports.clear();
         automatic = automatic_mode;
         auto tp = *picoquic_get_default_tp(engine.get());
         tp.n0_max_addresses = automatic ? Traversal::limit : 0;
@@ -467,17 +471,50 @@ struct Socket {
         return p == relay_peers.end() ? nullptr : &p->second;
     }
 
-    NetAddr label(EndpointId id, size_t index) {
-        uint16_t key = 10240;
-        for (auto& [n, peer] : relay_peers) {
-            if (peer.id == id) {
-                peer.index = index;
-                return NetAddr({"fd69:726f:6800::", n});
-            }
-            key = n + 1;
+    // Keep labels used by any live, handshaking or draining QUIC path. Pending
+    // stateless responses and reordered packets can also refer to a label.
+    void reclaim_labels() {
+        auto retain = [&](const sockaddr_storage& addr) {
+            if (auto peer = relay_peer(reinterpret_cast<const sockaddr*>(&addr))) peer->retained = true;
+        };
+        auto retain_packets = [&](picoquic_stateless_packet_t* packets) {
+            for (auto p = packets; p; p = p->next_packet) retain(p->addr_to);
+        };
+        retain_packets(engine->pending_stateless_packet);
+        for (auto c = picoquic_get_first_cnx(engine.get()); c; c = picoquic_get_next_cnx(c)) {
+            retain_packets(c->first_sooner);
+            for (int i = 0; i < c->nb_paths; ++i)
+                for (auto t = c->path[i]->first_tuple; t; t = t->next_tuple) retain(t->peer_addr);
         }
-        if (relay_peers.size() >= 4096) throw Error("too many relay peers");
+        for (auto it = relay_peers.begin(); it != relay_peers.end();) {
+            if (it->second.retained) {
+                it->second.retained = false;
+                ++it;
+            } else {
+                relay_ports.erase(it->second.id.bytes);
+                it = relay_peers.erase(it);
+            }
+        }
+    }
+
+    std::optional<NetAddr> label(const EndpointId& id, size_t index) {
+        auto known = relay_ports.find(id.bytes);
+        if (known != relay_ports.end()) {
+            relay_peers.at(known->second).index = index;
+            return NetAddr({"fd69:726f:6800::", known->second});
+        }
+        constexpr size_t limit = 4096;
+        if (relay_peers.size() >= limit) reclaim_labels();
+        if (relay_peers.size() >= limit) return std::nullopt;
+        // Synthetic relay addresses pass through the same inbound port
+        // checks as UDP addresses. Never assign a reserved source port.
+        uint16_t key;
+        do {
+            key = next_port;
+            next_port = key == UINT16_MAX ? 10240 : uint16_t(key + 1);
+        } while (picoquic_check_port_blocked(key) || relay_peers.contains(key));
         relay_peers[key] = {id, index};
+        relay_ports[id.bytes] = key;
         return NetAddr({"fd69:726f:6800::", key});
     }
 
@@ -550,12 +587,11 @@ struct Socket {
                     peer_gone(peer, index);
                     continue;
                 }
-                NetAddr from;
-                try { from = label(peer, index); }
-                catch (const Error&) { continue; }
+                auto from = label(peer, index);
+                if (!from) continue;
                 picoquic_cnx_t* c = nullptr;
                 auto t = picoquic_current_time();
-                picoquic_incoming_packet_ex(engine.get(), buf, n, from.ptr(), relay_local.ptr(), 0, 0, &c, t);
+                picoquic_incoming_packet_ex(engine.get(), buf, n, from->ptr(), relay_local.ptr(), 0, 0, &c, t);
                 if (c) {
                     auto s = state(c);
                     auto& choices = s->relay_choices;
@@ -633,7 +669,8 @@ struct Socket {
             if (!links[index]->online()) continue;
             s.relay_index = index;
             auto target = label(s.auth.peer, index);
-            int rc = picoquic_probe_new_path(s.conn, target.ptr(), relay_local.ptr(), t);
+            if (!target) return t + 1000000;
+            int rc = picoquic_probe_new_path(s.conn, target->ptr(), relay_local.ptr(), t);
             if (!rc) picoquic_reinsert_by_wake_time(s.conn->quic, s.conn, t);
             s.backup_at = t + (rc ? 250000 : 5000000);
             return s.backup_at;
@@ -963,7 +1000,11 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
     auto deadline = sock.deadline();
     auto remaining = targets.size();
     for (auto& target : targets) {
-        if (target.relay) target.addr = sock.label(remote.id, *target.relay);
+        if (target.relay) {
+            auto route = sock.label(remote.id, *target.relay);
+            if (!route) throw Error("too many active relay peers");
+            target.addr = *route;
+        }
         auto start = detail::Clock::now();
         auto until = start + (deadline - start) / int64_t(remaining--);
         if (remaining) until = std::min(until, start + detail::Millis(750));

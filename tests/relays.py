@@ -5,6 +5,7 @@ import os
 import select
 import socket
 import subprocess as sp
+import sys
 import tempfile
 import threading
 import time
@@ -125,6 +126,16 @@ def main():
         print("Trusted relay selection, failover, reconnect and stream continuity OK", flush=True)
 
 
+def churn():
+    with tempfile.TemporaryDirectory() as folder:
+        ca = folder + "/r.der"
+        with process([RUST, "relay", ca]) as relay:
+            sp.run(["build/relay_churn", read(relay), ca, "4224"], check=True, timeout=900)
+
+
 if __name__ == "__main__":
-    main()
-    partial()
+    if sys.argv[1:] == ["--churn"]:
+        churn()
+    else:
+        main()
+        partial()
