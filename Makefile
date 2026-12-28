@@ -1,18 +1,19 @@
 FTLC ?= ftlc
 PREFIX ?= $(HOME)/.local
-INCLUDES = -Iinclude -Ibuild/generated -Ibuild/ngtcp2/lib/includes -Ibuild/ngtcp2/crypto/includes \
+INCLUDES = -Iinclude -Isrc -Ibuild/mbedtls/include -Ibuild/blake3/c \
+           -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/ngtcp2/lib/includes -Ibuild/ngtcp2/crypto/includes \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wno-padding -std=c++23
-OBJECTS = build/tls.o build/transport.o build/address.o
+OBJECTS = build/tls.o build/transport.o build/address.o build/relay.o
 
 .PHONY: all check test reference install clean
 all: build/libiroh.a build/echo
 
-build/.deps: tools/deps.sh
+build/.deps: tools/deps.sh src/mbed_config.h
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
-build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp build/.deps
+build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp build/.deps
 	$(FTLC) $(FLAGS) $(INCLUDES) -c $< -o $@
 
 build/libiroh.a: $(OBJECTS) build/.deps
@@ -41,3 +42,7 @@ install: build/libiroh.a
 
 clean:
 	rm -rf build tests/reference/target
+
+.PHONY: test-checkout
+test-checkout: check build/peer
+	bash tests/checkout.sh

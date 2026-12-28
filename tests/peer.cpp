@@ -1,5 +1,6 @@
 #include <iroh.hpp>
 #include <iostream>
+#include <cstdlib>
 
 using namespace std::string_view_literals;
 
@@ -13,7 +14,11 @@ int main(int argc, char** argv) {
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = argv[2];
         iroh::Endpoint ep({argv[3], 0});
-        ep.set_timeout(5000);
+        ep.set_timeout(8000);
+        if (auto url = std::getenv("IROH_TEST_RELAY")) {
+            ep.use_relay(url, std::getenv("IROH_TEST_CA"));
+            check(ep.addr().addresses.empty());
+        }
         std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << ep.addr().ticket() << std::endl;
         auto c = serve
             ? ep.accept(alpn, argc == 5 ? std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt)

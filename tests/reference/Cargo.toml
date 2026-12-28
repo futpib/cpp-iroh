@@ -5,5 +5,6 @@ edition = "2024"
 
 [dependencies]
 iroh = "=1.7.0"
+iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
 iroh-tickets = "=1.0.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

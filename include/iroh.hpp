@@ -87,6 +87,9 @@ public:
     Address local_addr() const;
     EndpointAddr addr() const;
     void set_timeout(uint32_t milliseconds);
+    // Select a specific HTTPS home relay for both accepting and dialing.
+    void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
+    void use_direct();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
 

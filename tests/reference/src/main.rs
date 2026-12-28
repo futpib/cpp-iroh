@@ -2,13 +2,49 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{env, net::SocketAddr, time::Duration};
 
+async fn relay(cert_path: &str) {
+    use iroh_relay::server::{
+        CertConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig, testing,
+    };
+    let (certs, server_config) = testing::self_signed_tls_certs_and_config();
+    std::fs::write(cert_path, certs[0].as_ref()).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = format!("https://localhost:{port}/");
+    let mut relay = RelayConfig::new(([127, 0, 0, 1], 0));
+    relay.tls = Some(
+        TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config }).unwrap(),
+    );
+    relay.min_protocol_version = iroh_relay::http::ProtocolVersion::V3;
+    relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
+    let mut config = ServerConfig::default();
+    config.relay = Some(relay);
+    let _server = Server::spawn(config).await.unwrap();
+    println!("{url}");
+    std::future::pending::<()>().await;
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<_> = env::args().collect();
+    if args[1] == "relay" {
+        return relay(&args[2]).await;
+    }
     let alpn = args[2].as_bytes();
     let addr: SocketAddr = args[3].parse().unwrap();
-    let ep = Endpoint::builder(presets::Minimal)
-        .relay_mode(RelayMode::Disabled)
+    let url = env::var("IROH_TEST_RELAY")
+        .ok()
+        .map(|v| v.parse::<iroh::RelayUrl>().unwrap());
+    let relayed = url.is_some();
+    let mut builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+    if let Some(url) = &url {
+        let cert = std::fs::read(env::var("IROH_TEST_CA").unwrap()).unwrap();
+        let relay = iroh::RelayConfig::new(url.clone(), None);
+        builder = builder
+            .ca_tls_config(iroh_relay::tls::CaTlsConfig::custom_roots([cert.into()]))
+            .relay_mode(RelayMode::Custom(iroh::RelayMap::from_iter([relay])));
+    }
+    let ep = builder
         .bind_addr(addr)
         .unwrap()
         .alpns(vec![alpn.to_vec()])
@@ -20,18 +56,31 @@ async fn main() {
         .into_iter()
         .find(|a| a.ip() == addr.ip())
         .unwrap();
-    let ticket = EndpointTicket::new(EndpointAddr::new(ep.id()).with_ip_addr(bound));
+    let address = EndpointAddr::new(ep.id());
+    let ticket = EndpointTicket::new(if let Some(url) = url {
+        tokio::time::timeout(Duration::from_secs(8), ep.online())
+            .await
+            .unwrap();
+        address.with_relay_url(url)
+    } else {
+        address.with_ip_addr(bound)
+    });
     println!("{} {} {}", ep.id(), bound.port(), ticket);
     tokio::time::timeout(Duration::from_secs(15), async {
         if args[1] == "serve" {
             let c = ep.accept().await.unwrap().await.unwrap();
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
+            assert!(
+                c.paths()
+                    .iter()
+                    .any(|p| p.is_selected() && p.is_relay() == relayed)
+            );
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
             let data = rx.read_to_end(4 << 20).await.unwrap();
             tx.write_all(&data).await.unwrap();
             tx.finish().unwrap();
-            if args.len() > 4 {
+            {
                 let mut rx = c.accept_uni().await.unwrap();
                 let data = rx.read_to_end(4096).await.unwrap();
                 let mut tx = c.open_uni().await.unwrap();
@@ -50,6 +99,11 @@ async fn main() {
                 .unwrap();
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
+            assert!(
+                c.paths()
+                    .iter()
+                    .any(|p| p.is_selected() && p.is_relay() == relayed)
+            );
             let (mut tx, mut rx) = c.open_bi().await.unwrap();
             let data: Vec<u8> = (0..1_048_576).map(|i| i as u8).collect();
             tx.write_all(&data).await.unwrap();

@@ -30,6 +30,12 @@ std::string echo(const std::string& ticket, std::string_view request) {
 
 Run `build/echo` in one terminal. Pass the printed ticket to `build/echo TICKET hello` in a second terminal within 60 seconds. See [examples/echo.cpp](examples/echo.cpp) for both sides and [iroh.hpp](include/iroh.hpp) for the complete public API.
 
+## Relays
+
+Call `ep.use_relay("https://relay.example.org/")` on both endpoints before dialing or accepting. The relay must support `iroh-relay-v3`. This opens a TLS-verified WebSocket, signs the URL-bound challenge and advertises a relay-only ticket. The endpoints still authenticate each other over QUIC. Pass a PEM bundle or DER certificate file as the second argument to use private roots. The default CA file is `/etc/ssl/certs/ca-certificates.crt`.
+
+Relay selection is explicit. Configure a trusted URL for the recipient's home relay. The library never connects to arbitrary URLs from a parsed ticket. Call `ep.use_direct()` between connections to return to UDP. There is no automatic reconnect or background keepalive. Re-register after a lost relay connection.
+
 ## Behavior and limits
 
 - Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing uses the first IP matching the socket family.
@@ -37,10 +43,12 @@ Run `build/echo` in one terminal. Pass the printed ticket to `build/echo TICKET 
 - Choose the same ALPN on both sides (1–255 bytes, no NUL). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
 - Synchronous single-threaded API, one active connection per endpoint. Handles share state. Keep driving reads, writes or `wait_closed()` to process retransmissions and ACKs. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
-- This is an experimental transport subset. No automatic discovery, NAT hole punching, relay dialing, multipath, session resumption, hybrid post-quantum key exchange, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
+- This is an experimental transport subset. No automatic discovery, NAT hole punching, automatic path upgrades, multipath, session resumption, hybrid post-quantum key exchange, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
 
 ## Verification
 
-`make check` runs the FTLC unit tests. `make test` also requires Python 3 and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks endpoint identities, tickets, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. No public relays are contacted.
+`make check` runs the FTLC unit tests. `make test` also requires Python 3 and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks endpoint identities, tickets, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite also starts a local Rust HTTPS relay, verifies the selected path on the Rust peer and checks certificate rejection. No public relays are contacted.
 
-The [dependency build](tools/deps.sh) selects ngtcp2, picotls with its bundled minicrypto provider, and libsodium's Ed25519 implementation. It adapts ngtcp2's picotls provider and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.
+To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
+
+The [dependency build](tools/deps.sh) selects ngtcp2, picotls with its bundled minicrypto provider, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts ngtcp2's picotls provider and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.

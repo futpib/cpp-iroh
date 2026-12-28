@@ -5,6 +5,8 @@ import base64
 import os
 import subprocess as sp
 import time
+import tempfile
+from unittest.mock import patch
 
 CPP = "build/peer"
 RUST = os.environ.get("IROH_REFERENCE", "tests/reference/target/debug/iroh-reference")
@@ -18,7 +20,7 @@ def peer(binary, mode, ip, *args, alpn=ALPN):
 
 def exchange(server, client, ip):
     start = time.monotonic()
-    cmd = peer(server, "serve", ip, *(["full"] if server == RUST else []))
+    cmd = peer(server, "serve", ip)
     with sp.Popen(cmd, stdout=sp.PIPE, text=True) as listener:
         try:
             identity, _, ticket = listener.stdout.readline().split()
@@ -62,10 +64,33 @@ def reject(case):
                 listener.kill()
 
 
+def relayed():
+    with tempfile.TemporaryDirectory() as tmp:
+        cert = tmp + "/relay.der"
+        with sp.Popen([RUST, "relay", cert], stdout=sp.PIPE, text=True) as relay:
+            try:
+                url = relay.stdout.readline().strip()
+                assert url.startswith("https://localhost:")
+                with patch.dict(os.environ, IROH_TEST_RELAY=url, IROH_TEST_CA=cert):
+                    # Use the system CA bundle, which does not contain the temporary root.
+                    env = dict(os.environ, IROH_TEST_CA="/etc/ssl/certs/ca-certificates.crt")
+                    result = sp.run(peer(CPP, "serve", "127.0.0.1"), env=env,
+                                    capture_output=True, text=True, timeout=10)
+                    assert result.returncode == 1 and "certificate" in result.stderr.lower(), result
+                    print("Rejected untrusted relay certificate", flush=True)
+                    print("Testing relay-only tickets via Rust iroh-relay v3", flush=True)
+                    exchange(CPP, RUST, "127.0.0.1")
+                    exchange(RUST, CPP, "127.0.0.1")
+            finally:
+                relay.kill()
+
+
 if __name__ == "__main__":
+    os.environ.pop("IROH_TEST_RELAY", None)
     for ip in ["127.0.0.1", "::1"]:
         exchange(RUST, CPP, ip)
         exchange(CPP, RUST, ip)
         exchange(CPP, CPP, ip)
     for case in ["client ID", "server ID", "ALPN"]:
         reject(case)
+    relayed()

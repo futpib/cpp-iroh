@@ -18,6 +18,9 @@ fetch ngtcp2 ngtcp2/ngtcp2 5fcdec946ee8d1dcf1ebb55cb71ae6d228e28d5e # 1.27.1
 fetch picotls h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce
 fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.23
 
+fetch blake3 BLAKE3-team/BLAKE3 8b829b697fa4cfe35de35e9aa8c20b56266cb091 # 1.8.3
+fetch mbedtls Mbed-TLS/mbedtls 82e69999f91126589a28b70dd75b69fbcabe2711 # 3.6.8
+
 mkdir -p generated/ngtcp2
 sed -e 's/@PACKAGE_VERSION@/1.27.1/g' -e 's/@PACKAGE_VERSION_NUM@/0x011b01/g' \
     ngtcp2/lib/includes/ngtcp2/version.h.in > generated/ngtcp2/version.h
@@ -53,7 +56,19 @@ s=../sodium/src/libsodium
     "$s"/crypto_sign/ed25519/ref10/{keypair,open,sign}.c "$s/crypto_core/ed25519/ref10/ed25519_ref10.c" \
     "$s/crypto_hash/sha512/cp/hash_sha512_cp.c" "$s/crypto_core/ed25519/core_ed25519.c" "$s/crypto_verify/verify.c" "$s/sodium/utils.c"
 
+"$cc" -c -DBLAKE3_NO_SSE2 -DBLAKE3_NO_SSE41 -DBLAKE3_NO_AVX2 -DBLAKE3_NO_AVX512 \
+    ../blake3/c/{blake3,blake3_dispatch,blake3_portable}.c
+# Keep mbedTLS object names distinct from picotls's bundled algorithms.
+mkdir -p mbed
+(
+    cd mbed
+    rm -f ./*.o
+    "$cc" -c -I../../mbedtls/include -I../../mbedtls/library -I../../../src \
+        -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' ../../mbedtls/library/*.c
+    for obj in *.o; do mv "$obj" "../mbed_$obj"; done
+)
 {
+    cat ../blake3/LICENSE_CC0 ../mbedtls/LICENSE
     cat "$n/COPYING" ../sodium/LICENSE
     head -n 21 "$p/lib/picotls.c"
     cat "$p/deps/cifra/COPYING"

@@ -1,4 +1,4 @@
-#include "tls.hpp"
+#include "relay.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -12,7 +12,6 @@
 
 namespace iroh::detail {
 
-namespace {
 using Time = ngtcp2_tstamp;
 constexpr size_t mtu = 1200;
 constexpr size_t window = 256 * 1024;
@@ -23,6 +22,7 @@ Time now() {
     return uint64_t(t.tv_sec) * NGTCP2_SECONDS + t.tv_nsec;
 }
 
+namespace {
 [[noreturn]] void io_error(const char* what) {
     throw Error(std::string(what) + ": " + strerror(errno));
 }
@@ -58,6 +58,7 @@ struct NetAddr {
 };
 
 struct Packet {
+    EndpointId sender;
     NetAddr from;
     uint8_t data[65536];
     size_t size = 0;
@@ -106,6 +107,7 @@ struct Socket {
     Address address;
     int fd = -1;
     uint32_t timeout = 10000;
+    std::unique_ptr<Relay> relay;
     Session* active = nullptr;
 
     Socket(Address addr, std::optional<Seed>& seed)
@@ -126,6 +128,7 @@ struct Socket {
     Time deadline() const { return now() + timeout * NGTCP2_MILLISECONDS; }
 
     bool receive(Packet& packet, Time until) {
+        if (relay) return relay->receive(packet.sender, packet.data, packet.size, until);
         for (;;) {
             auto t = now();
             if (t >= until) return false;
@@ -150,6 +153,7 @@ struct Session {
     std::shared_ptr<Socket> socket;
     Tls tls;
     ngtcp2_conn* conn = nullptr;
+    EndpointId relay_peer;
     NetAddr remote;
     ngtcp2_path path{};
     std::map<int64_t, std::shared_ptr<Flow>> flows;
@@ -237,9 +241,19 @@ struct Session {
             do {
                 if (!socket->receive(first, until)) throw Timeout("accept timed out");
             } while (ngtcp2_accept(&hd, first.data, first.size) != 0 || hd.version != NGTCP2_PROTO_VER_V1);
-            remote = first.from;
+            if (socket->relay) {
+                if (pin && !(*pin == first.sender)) throw Error("unexpected relay sender");
+                pin = first.sender;
+            } else {
+                remote = first.from;
+            }
         } else {
-            remote = NetAddr(*target);
+            if (!socket->relay) remote = NetAddr(*target);
+        }
+        if (socket->relay) {
+            relay_peer = *pin;
+            // ngtcp2 needs a stable path label even when UDP is not in use.
+            remote = NetAddr({socket->local.storage.ss_family == AF_INET ? "127.0.0.1" : "::1", 443});
         }
         path.local = socket->local.quic();
         path.remote = remote.quic();
@@ -307,7 +321,13 @@ struct Session {
         if (!tls.ctx.ptls) return;
         uint8_t buf[mtu];
         auto n = ngtcp2_conn_write_connection_close(conn, nullptr, nullptr, buf, mtu, &reason, now());
-        if (n > 0) sendto(socket->fd, buf, size_t(n), MSG_DONTWAIT, remote.ptr(), remote.len);
+        if (n <= 0) return;
+        if (socket->relay) {
+            try { socket->relay->send(relay_peer, buf, size_t(n)); }
+            catch (...) {} // close is best effort, including during destruction
+        } else {
+            sendto(socket->fd, buf, size_t(n), MSG_DONTWAIT, remote.ptr(), remote.len);
+        }
     }
 
     void close(uint64_t code) {
@@ -340,9 +360,13 @@ struct Session {
     }
 
     void ingest(Packet& p) {
-        auto candidate = path;
-        candidate.remote = p.from.quic();
-        if (!ngtcp2_path_eq(&candidate, &path)) return;
+        if (socket->relay) {
+            if (!(p.sender == relay_peer)) return;
+        } else {
+            auto candidate = path;
+            candidate.remote = p.from.quic();
+            if (!ngtcp2_path_eq(&candidate, &path)) return;
+        }
         ngtcp2_pkt_info info{};
         int rv = ngtcp2_conn_read_pkt(conn, &path, &info, p.data, p.size, now());
         if (rv) fail(rv);
@@ -350,6 +374,11 @@ struct Session {
 
     void transmit(uint8_t* buf, ngtcp2_ssize n, Time t) {
         if (n < 0) fail(int(n));
+        if (socket->relay) {
+            socket->relay->send(relay_peer, buf, size_t(n));
+            ngtcp2_conn_update_pkt_tx_time(conn, t);
+            return;
+        }
         ssize_t sent;
         do {
             sent = sendto(socket->fd, buf, size_t(n), 0, remote.ptr(), remote.len);
@@ -476,7 +505,20 @@ Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
 
 EndpointId Endpoint::id() const { return socket_->identity.id; }
 Address Endpoint::local_addr() const { return socket_->address; }
-EndpointAddr Endpoint::addr() const { return {id(), {local_addr()}, {}}; }
+EndpointAddr Endpoint::addr() const {
+    if (socket_->relay) return {id(), {}, {socket_->relay->url()}};
+    return {id(), {local_addr()}, {}};
+}
+
+void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
+    if (socket_->active) throw Error("endpoint already in use");
+    socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
+}
+
+void Endpoint::use_direct() {
+    if (socket_->active) throw Error("endpoint already in use");
+    socket_->relay.reset();
+}
 
 void Endpoint::set_timeout(uint32_t milliseconds) {
     if (!milliseconds) throw Error("timeout must be positive");
@@ -490,6 +532,11 @@ Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> pee
 }
 
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
+    if (socket_->relay) {
+        auto s = std::make_shared<detail::Session>(socket_);
+        s->init(alpn, remote.id, &socket_->address);
+        return Connection(s);
+    }
     for (const auto& target : remote.addresses) {
         if (target.ip.contains(':') != (socket_->local.storage.ss_family == AF_INET6))
             continue;
