@@ -1,0 +1,97 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace iroh {
+
+struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+struct Timeout : Error { using Error::Error; };
+struct Closed : Error { using Error::Error; };
+
+using Seed = std::array<uint8_t, 32>;
+
+struct EndpointId {
+    std::array<uint8_t, 32> bytes{};
+    std::string hex() const;
+    static EndpointId parse(std::string_view text);
+    bool operator==(const EndpointId&) const = default;
+};
+
+struct Address {
+    std::string ip;
+    uint16_t port = 0;
+};
+
+struct EndpointAddr {
+    EndpointId id;
+    std::vector<Address> addresses;
+    std::vector<std::string> relays;
+    std::string ticket() const;
+    static EndpointAddr parse(std::string_view ticket);
+};
+
+namespace detail {
+struct Socket;
+struct Session;
+struct Flow;
+}
+
+class Stream {
+public:
+    int64_t id() const { return id_; }
+    void write_all(std::string_view data);
+    void finish();
+    // An empty read means the peer sent FIN.
+    std::string read(size_t max_bytes = 65536);
+    std::string read_to_end(size_t limit);
+
+private:
+    friend class Connection;
+    Stream(std::shared_ptr<detail::Session> session, int64_t id);
+    std::shared_ptr<detail::Session> session_;
+    std::shared_ptr<detail::Flow> flow_;
+    int64_t id_;
+};
+
+class Connection {
+public:
+    EndpointId remote_id() const;
+    std::string alpn() const;
+    Stream open_bi();
+    Stream open_uni();
+    Stream accept_bi();
+    Stream accept_uni();
+    void send_datagram(std::string_view data);
+    std::string read_datagram();
+    void wait_closed();
+    void close(uint64_t code = 0);
+
+private:
+    friend class Endpoint;
+    explicit Connection(std::shared_ptr<detail::Session> session);
+    std::shared_ptr<detail::Session> session_;
+};
+
+class Endpoint {
+public:
+    // The seed is the same 32 bytes used by iroh::SecretKey::from_bytes.
+    explicit Endpoint(Address bind, std::optional<Seed> seed = std::nullopt);
+    EndpointId id() const;
+    Address local_addr() const;
+    EndpointAddr addr() const;
+    void set_timeout(uint32_t milliseconds);
+    Connection connect(const EndpointAddr& remote, std::string_view alpn);
+    Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
+
+private:
+    std::shared_ptr<detail::Socket> socket_;
+};
+
+}

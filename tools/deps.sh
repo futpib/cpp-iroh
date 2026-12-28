@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p build
+cd build
+
+fetch() {
+    local name=$1 repo=$2 rev=$3
+    if ! test -d "$name/.git"; then
+        git init --quiet "$name"
+    fi
+    if [[ $(git -C "$name" rev-parse --verify HEAD 2>/dev/null || true) != "$rev" ]]; then
+        git -C "$name" fetch --quiet --depth=1 "https://github.com/$repo.git" "$rev"
+        git -C "$name" checkout --quiet --detach "$rev"
+    fi
+    git -C "$name" diff --quiet HEAD -- || { echo "Modified dependency $name" >&2; exit 1; }
+}
+fetch ngtcp2 ngtcp2/ngtcp2 5fcdec946ee8d1dcf1ebb55cb71ae6d228e28d5e # 1.27.1
+fetch picotls h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce
+fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.23
+
+mkdir -p generated/ngtcp2
+sed -e 's/@PACKAGE_VERSION@/1.27.1/g' -e 's/@PACKAGE_VERSION_NUM@/0x011b01/g' \
+    ngtcp2/lib/includes/ngtcp2/version.h.in > generated/ngtcp2/version.h
+
+# Use picotls's bundled C provider throughout ngtcp2, including Initial
+# packet protection. Its ECB implementation doesn't need an IV callback.
+sed -e 's|picotls/openssl.h|picotls/minicrypto.h|' \
+    -e 's/ptls_openssl_/ptls_minicrypto_/g' \
+    -e 's/ptls_cipher_init(actx, NULL);/if (actx->do_init) ptls_cipher_init(actx, NULL);/' \
+    ngtcp2/crypto/picotls/picotls.c > generated/ngtcp2_picotls.c
+
+# FTLC 0.4.25 otherwise skips the indirect exchange callback when it
+# sees differently qualified versions of this self-referential type.
+sed 's/const struct st_ptls_key_exchange_algorithm_t/struct st_ptls_key_exchange_algorithm_t/g' \
+    picotls/include/picotls.h > generated/picotls.h
+
+mkdir -p objects
+cd objects
+rm -f ./*.o
+cc=${FTLC:-ftlc}
+n=../ngtcp2
+p=../picotls
+c=$p/deps/cifra/src
+s=../sodium/src/libsodium
+"$cc" -c -I../generated -I"$n/lib/includes" -I"$n/lib" -I"$n/crypto/includes" -I"$n/crypto" \
+    -I"$p/include" -DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_UNISTD_H \
+    -DPTLS_OPENSSL_HAVE_CHACHA20_POLY1305 "$n"/lib/*.c "$n/crypto/shared.c" ../generated/ngtcp2_picotls.c
+"$cc" -c -I../generated -I"$p/include" -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
+    "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,aes128,aes256,chacha20,random}.c \
+    "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
+"$cc" -c -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
+"$cc" -c -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
+    "$s"/crypto_sign/ed25519/ref10/{keypair,open,sign}.c "$s/crypto_core/ed25519/ref10/ed25519_ref10.c" \
+    "$s/crypto_hash/sha512/cp/hash_sha512_cp.c" "$s/crypto_core/ed25519/core_ed25519.c" "$s/crypto_verify/verify.c" "$s/sodium/utils.c"
+
+{
+    cat "$n/COPYING" ../sodium/LICENSE
+    head -n 21 "$p/lib/picotls.c"
+    cat "$p/deps/cifra/COPYING"
+} > ../NOTICES
