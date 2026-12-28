@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -165,7 +166,12 @@ struct Https {
     }
 
     void connect_tls(const std::string& ca, uint64_t until) {
-        if (psa_crypto_init() != PSA_SUCCESS) throw Error("TLS initialization failed");
+        // Mbed TLS 3.6 populates its shared cipher list lazily, without a lock.
+        static std::once_flag initialized;
+        std::call_once(initialized, [] {
+            if (psa_crypto_init() != PSA_SUCCESS) throw Error("TLS initialization failed");
+            mbedtls_ssl_list_ciphersuites();
+        });
         fd = tcp_connect(url, until);
         check(mbedtls_x509_crt_parse_file(&roots, ca.c_str()));
         check(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT,

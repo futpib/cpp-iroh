@@ -1,6 +1,6 @@
 FTLC ?= ftlc
 PREFIX ?= $(HOME)/.local
-INCLUDES = -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -Isrc -Ibuild/mbedtls/include -Ibuild/blake3/c \
+INCLUDES = -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -Isrc -Ibuild/mbedtls/include -Ibuild/blake3/c \
            -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/quic \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23

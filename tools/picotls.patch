@@ -17,6 +17,23 @@
  /**
   * sets the negotiated protocol. If protocol_len is zero, strlen(protocol) is called to determine the length of the protocol name.
   */
+@@ -2060,6 +2063,7 @@
+         ptls_log__recalc_point(0, point);
+     return point->state.active_conns;
+ #else
++    (void)point;
+     return 0;
+ #endif
+ }
+@@ -2076,6 +2080,8 @@
+         ptls_log__recalc_conn(0, conn, getsni);
+     return conn->state.active_conns;
+ #else
++    (void)conn;
++    (void)getsni;
+     return 0;
+ #endif
+ }
 --- a/picotls.c
 +++ b/picotls.c
 @@ -270,6 +270,7 @@

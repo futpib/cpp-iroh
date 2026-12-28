@@ -39,19 +39,20 @@ mkdir -p objects
 cd objects
 rm -f ./*.o
 compile=(bash "$PWD/../../tools/compile.sh" -include "$PWD/../../src/dependency-warnings.h")
+# Disable unused picotls event logging. Its lazy log points are shared by endpoint threads.
 q=../quic
 p=../picotls
 c=$p/deps/cifra/src
 s=../sodium/src/libsodium
 "${compile[@]}" -I../generated -I"$p/include" -I"$q" -D_GNU_SOURCE \
-    -DPTLS_WITHOUT_OPENSSL -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 \
+    -DPTLS_WITHOUT_OPENSSL -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 \
     "$q"/{bbr,bbr1,bytestream,cc_common,cubic,c4,ech,error_names,fastcc,frames,frame_names,intformat}.c \
     "$q"/{logger,logwriter,loss_recovery,newreno,pacing,packet,packet_names,paths,performance_log,picohash}.c \
     "$q"/{picoquic_lb,picoquic_ptls_minicrypto,picosocks,picorbtree,picosplay,port_blocking,prague,qmux,quicctx}.c \
     "$q"/{register_all_cc_algorithms,sacks,scone,sender,siphash,spinbit,streams,ticket_store,timing}.c \
     "$q"/{token_store,tls_api,tp_names,transport,unified_log,util}.c
 mv transport.o quic_transport.o
-"${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
+"${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
     -I"$p/lib" ../generated/picotls.c "$p"/lib/{hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
 "${compile[@]}" -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
