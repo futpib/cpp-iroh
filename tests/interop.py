@@ -3,6 +3,7 @@
 
 import base64
 import os
+import socket
 import subprocess as sp
 import time
 import tempfile
@@ -18,12 +19,25 @@ def peer(binary, mode, ip, *args, alpn=ALPN):
     return [binary, mode, alpn, addr, *args]
 
 
-def exchange(server, client, ip):
+def stale_address(ticket, port):
+    raw = base64.b32decode(ticket[8:].upper() + "=" * (-len(ticket[8:]) % 8))
+    assert raw[33] == 1
+    address = bytes.fromhex("01007f000001")
+    while port >= 128:
+        address += bytes([128 | (port & 127)])
+        port >>= 7
+    raw = raw[:33] + bytes([2]) + address + bytes([port]) + raw[34:]
+    return "endpoint" + base64.b32encode(raw).decode().lower().rstrip("=")
+
+
+def exchange(server, client, ip, stale=None):
     start = time.monotonic()
     cmd = peer(server, "serve", ip)
     with sp.Popen(cmd, stdout=sp.PIPE, text=True) as listener:
         try:
             identity, _, ticket = listener.stdout.readline().split()
+            if stale:
+                ticket = stale_address(ticket, stale.getsockname()[1])
             result = sp.run(peer(client, "dial", ip, ticket), check=True,
                             stdout=sp.PIPE, text=True, timeout=20)
             out, _ = listener.communicate(timeout=10)
@@ -91,6 +105,12 @@ if __name__ == "__main__":
         exchange(RUST, CPP, ip)
         exchange(CPP, RUST, ip)
         exchange(CPP, CPP, ip)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.settimeout(1)
+        exchange(RUST, CPP, "127.0.0.1", silent)
+        assert len(silent.recv(1500)) >= 1200
+        print("Reached Rust peer after silent first address", flush=True)
     for case in ["client ID", "server ID", "ALPN"]:
         reject(case)
     relayed()

@@ -24,6 +24,8 @@ Time now() {
 }
 
 namespace {
+struct Unreachable : Error { using Error::Error; };
+
 [[noreturn]] void io_error(const char* what) {
     throw Error(std::string(what) + ": " + strerror(errno));
 }
@@ -161,7 +163,6 @@ struct Session {
     std::deque<int64_t> incoming[2];
     std::deque<std::string> datagrams;
     bool closed = false;
-    bool server = false;
 
     explicit Session(std::shared_ptr<Socket> s) : socket(std::move(s)) {
         if (socket->active) throw Error("endpoint already in use");
@@ -230,12 +231,11 @@ struct Session {
         return 0;
     }
 
-    void init(std::string_view alpn, std::optional<EndpointId> pin, const Address* target) {
+    void init(std::string_view alpn, std::optional<EndpointId> pin, Time until,
+              bool server, const Address* target = nullptr) {
         if (alpn.empty() || alpn.size() > 255 || alpn.contains('\0'))
             throw Error("ALPN must contain 1 to 255 non-NUL bytes");
         if (pin && *pin == socket->identity.id) throw Error("cannot connect to self");
-        server = !target;
-        auto until = socket->deadline();
         Packet first;
         ngtcp2_pkt_hd hd{};
         if (server) {
@@ -248,8 +248,8 @@ struct Session {
             } else {
                 remote = first.from;
             }
-        } else {
-            if (!socket->relay) remote = NetAddr(*target);
+        } else if (target) {
+            remote = NetAddr(*target);
         }
         if (socket->relay) {
             relay_peer = *pin;
@@ -384,6 +384,8 @@ struct Session {
         do {
             sent = sendto(socket->fd, buf, size_t(n), 0, remote.ptr(), remote.len);
         } while (sent < 0 && errno == EINTR);
+        if (sent < 0 && (errno == EHOSTUNREACH || errno == ENETUNREACH))
+            throw Unreachable("unreachable UDP address");
         if (sent != n) io_error("sendto");
         ngtcp2_conn_update_pkt_tx_time(conn, t);
     }
@@ -532,22 +534,36 @@ void Endpoint::set_timeout(uint32_t milliseconds) {
 
 Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> peer) {
     auto s = std::make_shared<detail::Session>(socket_);
-    s->init(alpn, peer, nullptr);
+    s->init(alpn, peer, socket_->deadline(), true);
     return Connection(s);
 }
 
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
     if (socket_->relay) {
         auto s = std::make_shared<detail::Session>(socket_);
-        s->init(alpn, remote.id, &socket_->address);
+        s->init(alpn, remote.id, socket_->deadline(), false);
         return Connection(s);
     }
+    auto matches = [&](const Address& a) {
+        return a.port && a.ip.contains(':') == (socket_->local.storage.ss_family == AF_INET6);
+    };
+    size_t remaining = std::count_if(remote.addresses.begin(), remote.addresses.end(), matches);
+    auto deadline = socket_->deadline();
     for (const auto& target : remote.addresses) {
-        if (target.ip.contains(':') != (socket_->local.storage.ss_family == AF_INET6))
-            continue;
-        auto s = std::make_shared<detail::Session>(socket_);
-        s->init(alpn, remote.id, &target);
-        return Connection(s);
+        if (!matches(target)) continue;
+        auto start = detail::now();
+        if (start >= deadline) throw Timeout("dial timed out");
+        auto until = start + (deadline - start) / remaining;
+        --remaining;
+        try {
+            auto s = std::make_shared<detail::Session>(socket_);
+            s->init(alpn, remote.id, until, false, &target);
+            return Connection(s);
+        } catch (const Timeout&) {
+            if (!remaining) throw;
+        } catch (const detail::Unreachable&) {
+            if (!remaining) throw;
+        }
     }
     throw Error("no direct address for this socket family");
 }

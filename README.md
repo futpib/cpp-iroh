@@ -50,7 +50,7 @@ Relay selection is explicit. Configure a trusted URL for the recipient's home re
 
 ## Behavior and limits
 
-- Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing uses the first IP matching the socket family.
+- Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing shares the timeout across matching addresses and retries unreachable or silent addresses. Authentication errors stop the dial.
 - TLS 1.3 uses Ed25519 raw public keys for both peers. Pass an optional 32-byte seed to keep the same identity across runs. The dialer pins the endpoint ID. The listener can pass an expected ID to `accept` or authorize the verified `remote_id()` before handling data. Exchange tickets using a trusted channel.
 - Choose the same ALPN on both sides (1–255 bytes, no NUL). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
 - Synchronous single-threaded API, one active connection per endpoint. Handles share state. Keep driving reads, writes or `wait_closed()` to process retransmissions and ACKs. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
