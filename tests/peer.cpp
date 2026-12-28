@@ -141,7 +141,10 @@ static void echo(iroh::Connection c, iroh::Endpoint ep) {
         bi.write_all(first);
         if (std::getenv("IROH_TEST_RESTORE")) bi.write_all(prefix(bi));
     }
+    // Progress must resume before the regular five-second keepalive.
+    if (std::getenv("IROH_TEST_EARLY_LOSS")) ep.set_timeout(4000);
     auto data = bi.read_to_end(4 << 20);
+    if (std::getenv("IROH_TEST_EARLY_LOSS")) ep.set_timeout(12000);
     bi.write_all(data);
     bi.finish();
     auto uni = c.accept_uni();

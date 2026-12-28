@@ -14,6 +14,7 @@ struct Traversal {
     void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from, UdpPort* port);
     uint64_t drive(const std::vector<Address>& local, uint64_t now, bool relay_online);
     bool has_direct() const;
+    void received_data();
     void mapping_changed(UdpPort& port, uint64_t now);
     void network_change();
     uint64_t prefer_direct(uint64_t now, bool relay_online);
@@ -37,6 +38,7 @@ struct Traversal {
     uint64_t next_seq_ = 0;
     uint64_t round_ = 0;
     uint64_t next_round_ = 0;
+    uint64_t check_after_ = 0;
     uint64_t budget_time_ = 0;
     unsigned sent_ = 0;
     bool changed_ = false;

@@ -156,7 +156,10 @@ struct State {
             if (len > window - f.available()) return -1;
             if (len) f.received.append(reinterpret_cast<char*>(bytes), len);
             if (event == picoquic_callback_stream_fin) f.fin = true;
-            else picoquic_set_app_flow_control(conn, id, 1);
+            else {
+                picoquic_set_app_flow_control(conn, id, 1);
+                if (len) traversal.received_data();
+            }
         }
         retire(id, f);
         return 0;

@@ -193,6 +193,10 @@ bool Traversal::has_direct() const {
     return false;
 }
 
+void Traversal::received_data() {
+    if (conn_->is_multipath_enabled) check_after_ = picoquic_current_time() + 500000;
+}
+
 void Traversal::mapping_changed(UdpPort& port, uint64_t now) {
     if (!conn_->is_multipath_enabled) return;
     bool backup = false;
@@ -232,6 +236,16 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
         if (relayed(p) && validated(p) && p->first_tuple->p_remote_cnxid) have_relay = true;
     }
     if (have_relay && relay_online) {
+        // A receiver sending only ACKs has no loss timer. Probe once after
+        // a quiet interval so a failed direct path can start PTO recovery.
+        if (check_after_ && now >= check_after_) {
+            check_after_ = 0;
+            if (has_direct()) {
+                uint8_t ping = picoquic_frame_type_ping;
+                picoquic_queue_misc_frame(conn_, &ping, 1, 0, picoquic_packet_context_application);
+            }
+        }
+        if (check_after_) next = std::min(next, check_after_);
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
             if (relayed(p) || !validated(p) || p->nb_retransmit < 3 || !p->last_packet_received_at) continue;
