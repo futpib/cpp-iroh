@@ -10,4 +10,5 @@ iroh-relay = { version = "=1.7.0", features = ["server", "test-utils"] }
 iroh-tickets = "=1.0.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

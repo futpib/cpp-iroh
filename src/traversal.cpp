@@ -176,7 +176,7 @@ bool Traversal::has_direct() const {
     return false;
 }
 
-void Traversal::prefer_direct(uint64_t now) {
+void Traversal::prefer_direct(uint64_t now, bool relay_online) {
     if (!conn_->is_multipath_enabled) return;
     // A peer may still return ACKs over a broken direct path even when our
     // packets reach it via the relay. Retire that path on both sides after
@@ -187,7 +187,7 @@ void Traversal::prefer_direct(uint64_t now) {
         if (relayed(p) && p->first_tuple->challenge_verified && !p->path_is_demoted &&
             !p->is_abandon_requested && p->first_tuple->p_remote_cnxid) have_relay = true;
     }
-    if (have_relay) {
+    if (have_relay && relay_online) {
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
             if (relayed(p) || p->path_is_demoted || p->is_abandon_requested ||
@@ -217,11 +217,15 @@ int Traversal::open(const Address& address) {
         if (!p->path_is_demoted && !picoquic_compare_addr(to.ptr(),
             reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr))) return 0;
     }
-    return picoquic_probe_new_path(conn_, to.ptr(), bind_.ptr(), picoquic_current_time());
+    auto t = picoquic_current_time();
+    int rc = picoquic_probe_new_path(conn_, to.ptr(), bind_.ptr(), t);
+    // Probing changes the path list but does not reschedule an idle engine.
+    if (!rc) picoquic_reinsert_by_wake_time(conn_->quic, conn_, t);
+    return rc;
 }
 
-uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now) {
-    prefer_direct(now);
+uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now, bool relay_online) {
+    prefer_direct(now, relay_online);
     if (!conn_->is_multipath_enabled || !conn_->local_parameters.n0_max_addresses ||
         !conn_->remote_parameters.n0_max_addresses) return UINT64_MAX;
     update_local(local);

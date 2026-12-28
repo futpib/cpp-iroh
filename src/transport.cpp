@@ -1,7 +1,7 @@
 #include "relay.hpp"
 #include "discovery.hpp"
 #include "traversal.hpp"
-#include "qad.hpp"
+#include "relay_link.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -58,6 +58,9 @@ struct State {
     picoquic_cnx_t* conn = nullptr;
     Auth auth;
     Traversal traversal;
+    std::optional<size_t> relay_index;
+    std::vector<size_t> relay_choices;
+    uint64_t backup_at = 0;
     std::string alpn;
     bool client = false;
     bool ready = false;
@@ -117,6 +120,7 @@ struct State {
 struct Socket {
     Identity identity;
     NetAddr local;
+    NetAddr relay_local{{"fd69:726f:6800::", 1}};
     Address address;
     Fd udp, wake_read, wake_write;
     std::mutex mutex;
@@ -127,9 +131,12 @@ struct Socket {
     uint32_t timeout = 10000;
     bool automatic = false;
     std::vector<Address> candidates;
-    std::unique_ptr<Relay> relay;
-    std::unique_ptr<Qad> qad;
-    std::map<uint16_t, EndpointId> relay_peers;
+    struct RelayPeer {
+        EndpointId id;
+        size_t index;
+    };
+    std::vector<std::unique_ptr<RelayLink>> links;
+    std::map<uint16_t, RelayPeer> relay_peers;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
     std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
@@ -217,8 +224,8 @@ struct Socket {
                 sockaddr* peer = nullptr;
                 picoquic_get_peer_addr(c, &peer);
                 if (auto id = relay_peer(peer)) {
-                    if (pin && !(*pin == *id)) s->auth.failure = "unexpected relay sender";
-                    s->auth.expected = *id;
+                    if (pin && !(*pin == id->id)) s->auth.failure = "unexpected relay sender";
+                    s->auth.expected = id->id;
                 }
             }
         }
@@ -316,31 +323,71 @@ struct Socket {
         return 0;
     }
 
-    // Isolate WebSocket identities in a separate address space. A UDP
-    // packet is never accepted with a synthetic relay address.
-    const EndpointId* relay_peer(const sockaddr* a) const {
+    void configure_relays(const std::vector<RelayConfig>& configs, bool automatic_mode) {
+        if (!sessions.empty()) throw Error("endpoint already in use");
+        std::vector<std::unique_ptr<RelayLink>> next;
+        for (auto config : configs) {
+            config.url = relay_url(config.url);
+            if (std::any_of(next.begin(), next.end(), [&](auto& l) { return l->url() == config.url; }))
+                throw Error("duplicate relay");
+            next.push_back(std::make_unique<RelayLink>(identity, std::move(config), wake_write.value, timeout));
+        }
+        std::string last;
+        bool available = false;
+        for (auto& link : next) {
+            auto err = link->wait_registration();
+            if (err.empty()) available = true;
+            else last = std::move(err);
+        }
+        if (!next.empty() && !available) throw Error("no available relay: " + last);
+        links = std::move(next);
+        relay_peers.clear();
+        automatic = automatic_mode;
+        auto tp = *picoquic_get_default_tp(engine.get());
+        tp.n0_max_addresses = automatic ? Traversal::limit : 0;
+        picoquic_set_default_tp(engine.get(), &tp);
+        wake();
+    }
+
+    // A synthetic address represents the remote endpoint, so a change of
+    // WebSocket leaves QUIC's validated relay path and packet numbers intact.
+    RelayPeer* relay_peer(const sockaddr* a) {
         if (!synthetic(a)) return nullptr;
         auto p = relay_peers.find(ntohs(reinterpret_cast<const sockaddr_in6*>(a)->sin6_port));
         return p == relay_peers.end() ? nullptr : &p->second;
     }
 
-    NetAddr label(EndpointId id) {
+    NetAddr label(EndpointId id, size_t index) {
         uint16_t key = 10240;
         for (auto& [n, peer] : relay_peers) {
-            if (peer == id) return NetAddr({"fd69:726f:6800::", n});
+            if (peer.id == id) {
+                peer.index = index;
+                return NetAddr({"fd69:726f:6800::", n});
+            }
             key = n + 1;
         }
         if (relay_peers.size() >= 4096) throw Error("too many relay peers");
-        relay_peers[key] = id;
+        relay_peers[key] = {id, index};
         return NetAddr({"fd69:726f:6800::", key});
+    }
+
+    std::optional<Address> observed() const {
+        for (auto& link : links) {
+            if (auto q = link->discovery()) {
+                if (auto a = q->observed()) return a;
+            }
+        }
+        return std::nullopt;
     }
 
     std::vector<Address> advertised() const {
         auto result = candidates;
-        if (qad) {
-            auto addr = qad->observed();
-            if (addr && std::find(result.begin(), result.end(), *addr) == result.end())
-                result.insert(result.begin(), *addr);
+        for (auto& link : links) {
+            if (auto q = link->discovery()) {
+                auto addr = q->observed();
+                if (addr && std::find(result.begin(), result.end(), *addr) == result.end())
+                    result.insert(result.begin(), *addr);
+            }
         }
         return result;
     }
@@ -352,20 +399,37 @@ struct Socket {
             auto n = recvfrom(udp.value, buf, sizeof(buf), 0, from.ptr(), &from.len);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvfrom");
-            if (!n || synthetic(from.ptr()) || (relay && !automatic)) continue;
-            if (qad && qad->receive(from, local, buf, size_t(n))) continue;
+            if (!n || synthetic(from.ptr()) || (!links.empty() && !automatic)) continue;
+            bool handled = false;
+            for (auto& link : links) {
+                auto q = link->discovery();
+                if (q && q->receive(from, local, buf, size_t(n))) { handled = true; break; }
+            }
+            if (handled) continue;
             picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
                                      picoquic_current_time());
         }
-        if (!relay) return;
-        for (unsigned i = 0; i < 64; ++i) {
-            EndpointId peer;
-            size_t n;
-            if (!relay->receive(peer, buf, n, 0)) break;
-            auto from = label(peer);
-            picoquic_incoming_packet(engine.get(), buf, n, from.ptr(), local.ptr(), 0, 0,
-                                     picoquic_current_time());
-            if (i == 63) wake();
+        for (size_t index = 0; index < links.size(); ++index) {
+            for (unsigned i = 0; i < 64; ++i) {
+                EndpointId peer;
+                size_t n;
+                if (!links[index]->receive(peer, buf, n)) break;
+                NetAddr from;
+                try { from = label(peer, index); }
+                catch (const Error&) { continue; }
+                picoquic_cnx_t* c = nullptr;
+                auto t = picoquic_current_time();
+                picoquic_incoming_packet_ex(engine.get(), buf, n, from.ptr(), relay_local.ptr(), 0, 0, &c, t);
+                if (c) {
+                    auto s = state(c);
+                    auto& choices = s->relay_choices;
+                    if ((!s->relay_index || c->latest_receive_time == t) &&
+                        (s->ready ? s->auth.peer == peer : s->auth.expected && *s->auth.expected == peer) &&
+                        (choices.empty() || std::find(choices.begin(), choices.end(), index) != choices.end()))
+                        s->relay_index = index;
+                }
+                if (i == 63) wake();
+            }
         }
     }
 
@@ -380,7 +444,20 @@ struct Socket {
                                                    &n, &to.storage, &from.storage, &index, nullptr, &c);
             if (rc || !n) return;
             if (synthetic(to.ptr())) {
-                if (auto peer = relay_peer(to.ptr()); relay && peer) relay->send(*peer, buf, n);
+                if (auto peer = relay_peer(to.ptr())) {
+                    size_t link = peer->index;
+                    if (auto it = sessions.find(c); it != sessions.end()) {
+                        auto& s = *it->second;
+                        link = s.relay_index.value_or(link);
+                        if (!links[link]->online()) {
+                            for (size_t i : s.relay_choices) {
+                                if (links[i]->online()) { link = i; break; }
+                            }
+                        }
+                        s.relay_index = link;
+                    }
+                    links[link]->send(peer->id, buf, n);
+                }
                 continue;
             }
             auto len = to.storage.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
@@ -396,6 +473,26 @@ struct Socket {
         wake();
     }
 
+    uint64_t open_backup(State& s, uint64_t t) {
+        if (!s.client || !s.conn->is_multipath_enabled || s.relay_choices.empty()) return UINT64_MAX;
+        for (int i = 0; i < s.conn->nb_paths; ++i) {
+            auto p = s.conn->path[i];
+            if (!p->path_is_demoted && synthetic(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr)))
+                return UINT64_MAX;
+        }
+        if (t < s.backup_at) return s.backup_at;
+        for (auto index : s.relay_choices) {
+            if (!links[index]->online()) continue;
+            s.relay_index = index;
+            auto target = label(s.auth.peer, index);
+            int rc = picoquic_probe_new_path(s.conn, target.ptr(), relay_local.ptr(), t);
+            if (!rc) picoquic_reinsert_by_wake_time(s.conn->quic, s.conn, t);
+            s.backup_at = t + (rc ? 250000 : 5000000);
+            return s.backup_at;
+        }
+        return UINT64_MAX;
+    }
+
     void run() {
         try {
             for (;;) {
@@ -405,11 +502,17 @@ struct Socket {
                 uint64_t next_probe = UINT64_MAX;
                 if (!stopping) {
                     receive();
-                    if (qad) next_probe = qad->drive(picoquic_current_time(), udp.value, local);
+                    for (auto& link : links) {
+                        if (auto q = link->discovery())
+                            next_probe = std::min(next_probe, q->drive(picoquic_current_time(), udp.value, local));
+                    }
                     auto routes = advertised();
                     for (auto& [c, s] : sessions) {
-                        if (s->ready && !s->closed)
-                            next_probe = std::min(next_probe, s->traversal.drive(routes, picoquic_current_time()));
+                        if (!s->ready || s->closed) continue;
+                        auto t = picoquic_current_time();
+                        next_probe = std::min(next_probe, open_backup(*s, t));
+                        bool online = s->relay_index && links[*s->relay_index]->online();
+                        next_probe = std::min(next_probe, s->traversal.drive(routes, t, online));
                     }
                 }
                 flush();
@@ -422,13 +525,12 @@ struct Socket {
                 }
                 changed.notify_all();
                 if (stopping) return;
-                pollfd fds[] = {{wake_read.value, POLLIN, 0}, {udp.value, POLLIN, 0},
-                                {relay ? relay->fd() : -1, POLLIN, 0}};
+                pollfd fds[] = {{wake_read.value, POLLIN, 0}, {udp.value, POLLIN, 0}};
                 auto t = picoquic_current_time();
                 auto delay = picoquic_get_next_wake_delay(engine.get(), t, 1000000);
                 if (next_probe < t + uint64_t(delay)) delay = next_probe > t ? int64_t(next_probe - t) : 0;
                 lock.unlock();
-                if (poll(fds, 3, int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
+                if (poll(fds, 2, int((delay + 999) / 1000)) < 0 && errno != EINTR) io_error("poll");
             }
         } catch (const std::exception& e) {
             std::lock_guard guard(mutex);
@@ -494,48 +596,25 @@ EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
     EndpointAddr result;
     result.id = id();
-    if (!socket_->relay || socket_->automatic) result.addresses = socket_->advertised();
-    if (socket_->relay) result.relays.push_back(socket_->relay->url());
+    if (socket_->links.empty() || socket_->automatic) result.addresses = socket_->advertised();
+    for (auto& link : socket_->links)
+        if (link->online()) result.relays.push_back(link->url());
     return result;
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
     std::lock_guard guard(socket_->mutex);
-    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
-    socket_->relay = std::make_unique<detail::Relay>(socket_->identity, url, ca_bundle, socket_->timeout);
-    socket_->qad.reset();
-    socket_->automatic = false;
-    auto tp = *picoquic_get_default_tp(socket_->engine.get());
-    tp.n0_max_addresses = 0;
-    picoquic_set_default_tp(socket_->engine.get(), &tp);
-    socket_->wake();
+    socket_->configure_relays({{url, ca_bundle}}, false);
 }
 
 void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
-    if (relays.empty()) return use_direct();
     std::lock_guard guard(socket_->mutex);
-    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
-    std::string last;
-    for (auto& config : relays) {
-        try {
-            auto relay = std::make_unique<detail::Relay>(socket_->identity, config.url, config.ca_bundle,
-                                                        socket_->timeout / relays.size());
-            socket_->qad = config.quic_port ? std::make_unique<detail::Qad>(config, *relay) : nullptr;
-            socket_->relay = std::move(relay);
-            socket_->automatic = true;
-            auto tp = *picoquic_get_default_tp(socket_->engine.get());
-            tp.n0_max_addresses = detail::Traversal::limit;
-            picoquic_set_default_tp(socket_->engine.get(), &tp);
-            socket_->wake();
-            return;
-        } catch (const Error& e) { last = e.what(); }
-    }
-    throw Error("no available relay: " + last);
+    socket_->configure_relays(relays, !relays.empty());
 }
 
 std::optional<Address> Endpoint::observed_addr() const {
     std::lock_guard guard(socket_->mutex);
-    return socket_->qad ? socket_->qad->observed() : std::nullopt;
+    return socket_->observed();
 }
 
 void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
@@ -562,14 +641,7 @@ void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uin
 
 void Endpoint::use_direct() {
     std::lock_guard guard(socket_->mutex);
-    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
-    socket_->relay.reset();
-    socket_->qad.reset();
-    socket_->automatic = false;
-    auto tp = *picoquic_get_default_tp(socket_->engine.get());
-    tp.n0_max_addresses = 0;
-    picoquic_set_default_tp(socket_->engine.get(), &tp);
-    socket_->wake();
+    socket_->configure_relays({}, false);
 }
 
 void Endpoint::set_timeout(uint32_t milliseconds) {
@@ -612,31 +684,47 @@ Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) 
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
     sock.check();
-    std::vector<detail::NetAddr> targets;
-    if (!sock.relay || sock.automatic) {
+    struct Target {
+        detail::NetAddr addr;
+        std::optional<size_t> relay;
+    };
+    std::vector<Target> targets;
+    if (sock.links.empty() || sock.automatic) {
         for (auto& a : remote.addresses) {
             if (!a.port || a.ip.contains(':') != (sock.local.storage.ss_family == AF_INET6)) continue;
             detail::NetAddr target(a);
-            if (!detail::synthetic(target.ptr())) targets.push_back(target);
+            if (!detail::synthetic(target.ptr())) targets.push_back({target, std::nullopt});
         }
     }
-    if (sock.relay && (!sock.automatic ||
-        std::find(remote.relays.begin(), remote.relays.end(), sock.relay->url()) != remote.relays.end()))
-        targets.push_back(sock.label(remote.id));
-    if (targets.empty()) throw Error("no direct address for this socket family");
+    std::vector<size_t> choices;
+    for (size_t i = 0; i < sock.links.size(); ++i) {
+        bool match = !sock.automatic;
+        for (auto& url : remote.relays) {
+            try { if (detail::relay_url(url) == sock.links[i]->url()) match = true; }
+            catch (const Error&) {}
+        }
+        if (match) choices.push_back(i);
+    }
+    for (auto i : choices)
+        if (sock.links[i]->online()) targets.push_back({{}, i});
+    if (targets.empty() && !choices.empty()) targets.push_back({{}, choices.front()});
+    if (targets.empty()) throw Error("no compatible direct address or trusted relay");
     auto deadline = sock.deadline();
     auto remaining = targets.size();
     for (auto& target : targets) {
+        if (target.relay) target.addr = sock.label(remote.id, *target.relay);
         auto start = detail::Clock::now();
         auto until = start + (deadline - start) / int64_t(remaining--);
         if (remaining) until = std::min(until, start + detail::Millis(750));
         auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
-                                    target.ptr(), picoquic_current_time(), 1, nullptr, std::string(alpn).c_str(), 1);
+                                    target.addr.ptr(), picoquic_current_time(), 1, nullptr, std::string(alpn).c_str(), 1);
         if (!c) throw Error("cannot allocate QUIC connection");
         auto s = sock.state(c);
         s->auth.expected = remote.id;
+        s->relay_index = target.relay;
+        s->relay_choices = choices;
         s->alpn = std::string(alpn);
-        picoquic_set_local_addr(c, sock.local.ptr());
+        picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : sock.local.ptr());
         try {
             if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
             sock.wake();
@@ -681,7 +769,8 @@ std::vector<Path> Connection::paths() const {
         Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
                   p->smoothed_rtt, p->bytes_sent, p->received};
         auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
-        if (detail::synthetic(peer)) info.relay = sock.relay->url();
+        if (auto route = sock.relay_peer(peer))
+            info.relay = sock.links[session_->state->relay_index.value_or(route->index)]->url();
         else info.remote = detail::NetAddr::decode(peer);
         paths.push_back(info);
     }

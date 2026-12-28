@@ -35,6 +35,7 @@ struct RelayConfig {
     std::string url;
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint16_t quic_port = 0;
+    std::string auth_token{};
 };
 
 struct Path {

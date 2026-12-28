@@ -1,0 +1,101 @@
+#include <iroh.hpp>
+#include <cassert>
+#include <chrono>
+#include <iostream>
+#include <thread>
+
+static void stage(const char* name) {
+    std::cout << name << std::endl;
+    std::string reply;
+    if (!std::getline(std::cin, reply)) throw iroh::Error("test input closed");
+}
+
+static void wait_for(iroh::Endpoint& ep, std::vector<std::string> expected) {
+    for (int i = 0; i < 500; ++i) {
+        if (ep.addr().relays == expected) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw iroh::Error("relay registration did not change");
+}
+
+static void verify(iroh::Connection& c, const std::string& url) {
+    auto paths = c.paths();
+    assert(paths.size() == 1 && paths[0].is_relay() && paths[0].relay == url);
+}
+
+int main(int argc, char** argv) {
+    try {
+        if (argc != 6) return 2;
+        std::string first = argv[1], second = argv[3];
+        std::vector<iroh::RelayConfig> options{{argv[5], argv[2]}, {first, argv[2]}, {second, argv[4]}};
+        iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
+        a.set_relays(options);
+        b.set_relays(options);
+        a.listen({"relay/1"});
+        wait_for(a, {first, second});
+        wait_for(b, {first, second});
+        auto addr = a.addr();
+        addr.relays = {second};
+        auto client = b.connect(addr, "relay/1");
+        auto server = a.accept();
+        auto c = b.connect(a.addr(), "relay/1");
+        auto d = a.accept();
+        verify(client, second);
+        verify(server, second);
+        client.send_datagram("other");
+        assert(server.read_datagram() == "other");
+        verify(c, first);
+        verify(d, first);
+        client.close();
+        server.wait_closed();
+        auto tx = c.open_bi();
+        tx.write_all("start");
+        auto rx = d.accept_bi();
+        assert(rx.read(5) == "start");
+        iroh::Endpoint x({"127.0.0.1", 0}), y({"127.0.0.1", 0});
+        x.set_relays({options[1]});
+        y.set_relays({options[1]});
+        y.listen({"direct/1"});
+        auto udp = x.connect(y.addr(), "direct/1");
+        auto receiver = y.accept();
+        for (int i = 0; i < 300 && udp.paths().size() < 2; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto paths = udp.paths();
+        assert(paths.size() == 2 && paths[0].selected && !paths[0].is_relay());
+        assert(paths[1].is_relay() && !paths[1].selected);
+        stage("registered");
+        wait_for(x, {});
+        wait_for(y, {});
+        udp.send_datagram("still direct");
+        assert(receiver.read_datagram() == "still direct");
+        wait_for(a, {second});
+        wait_for(b, {second});
+        tx.write_all("continued");
+        assert(rx.read(9) == "continued");
+        rx.write_all("reply");
+        assert(tx.read(5) == "reply");
+        verify(c, second);
+        verify(d, second);
+        stage("failed-over");
+        wait_for(a, {first, second});
+        wait_for(b, {first, second});
+        stage("reconnected");
+        wait_for(a, {first});
+        wait_for(b, {first});
+        tx.write_all("finish");
+        tx.finish();
+        assert(rx.read_to_end(6) == "finish");
+        rx.write_all("done");
+        rx.finish();
+        assert(tx.read_to_end(4) == "done");
+        verify(c, first);
+        verify(d, first);
+        c.close(42);
+        d.wait_closed();
+        assert(d.close_code() == 42);
+        std::cout << "same stream survived both outages" << std::endl;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        return 1;
+    }
+}

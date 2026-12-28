@@ -12,9 +12,9 @@ struct Traversal {
     void init(picoquic_cnx_t* c, int fd, const NetAddr& bind);
     int receive(uint64_t kind, const uint8_t* data, size_t size);
     void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from);
-    uint64_t drive(const std::vector<Address>& local, uint64_t now);
+    uint64_t drive(const std::vector<Address>& local, uint64_t now, bool relay_online);
     bool has_direct() const;
-    void prefer_direct(uint64_t now);
+    void prefer_direct(uint64_t now, bool relay_online);
     int open(const Address& peer);
 
     struct Candidate {

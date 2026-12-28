@@ -6,7 +6,7 @@ namespace iroh::detail {
 // One authenticated WebSocket to an explicitly configured home relay.
 class Relay {
 public:
-    Relay(Identity& identity, const std::string& url, const std::string& ca, uint32_t timeout);
+    Relay(Identity& identity, const RelayConfig& config, uint32_t timeout);
     ~Relay();
     int fd() const;
     const std::string& url() const;
@@ -19,6 +19,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+std::string relay_url(const std::string& url);
 uint64_t now();
 
 }

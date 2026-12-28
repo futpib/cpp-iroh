@@ -4,7 +4,7 @@ INCLUDES = -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -Isrc -Ibuild/mbedt
            -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/quic \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23
-OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/discovery.o
+OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o
 
 .PHONY: all check test reference install clean
 all: build/libiroh.a build/echo
@@ -13,7 +13,7 @@ build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch src/mbed_config
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
-build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/discovery.hpp src/net.hpp src/traversal.hpp src/qad.hpp build/.deps
+build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/relay_link.hpp src/discovery.hpp src/net.hpp src/traversal.hpp src/qad.hpp build/.deps
 	FTLC="$(FTLC)" bash tools/compile.sh $(FLAGS) $(INCLUDES) -include src/dependency-warnings.h $< -o $@
 
 build/libiroh.a: $(OBJECTS) build/.deps
@@ -33,8 +33,9 @@ check: build/unit build/concurrency
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
 
-test: check build/echo build/peer build/discovery reference
+test: check build/echo build/peer build/relays build/discovery reference
 	FTLC="$(FTLC)" python3 tests/consumer.py
+	python3 -B tests/relays.py
 	python3 tests/interop.py
 	python3 tests/discovery.py
 
@@ -51,7 +52,8 @@ CHECKOUT = build/reference/target/debug/iroh-reference
 reference-checkout:
 	bash tests/checkout.sh
 
-test-checkout: check build/peer build/discovery reference-checkout
+test-checkout: check build/peer build/relays build/discovery reference-checkout
+	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py
 	IROH_REFERENCE=$(CHECKOUT) python3 tests/interop.py
 	IROH_REFERENCE=$(CHECKOUT) python3 tests/discovery.py
 

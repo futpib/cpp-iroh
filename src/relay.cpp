@@ -296,7 +296,13 @@ struct Relay::Impl : Https {
     size_t pos = 0, segment = 0;
     EndpointId sender;
 
-    void upgrade(uint64_t until) {
+    void upgrade(uint64_t until, const std::string& token) {
+        std::string auth;
+        if (!token.empty()) {
+            for (unsigned char c : token)
+                if (c < 33 || c >= 127) throw Error("invalid relay authorization token");
+            auth = "Authorization: Bearer " + token + "\r\n";
+        }
         uint8_t nonce[16], digest[20];
         ptls_minicrypto_random_bytes(nonce, sizeof(nonce));
         auto key = base64(nonce, sizeof(nonce));
@@ -304,7 +310,7 @@ struct Relay::Impl : Https {
         check(mbedtls_sha1(reinterpret_cast<const uint8_t*>(challenge.data()), challenge.size(), digest));
         write("GET " + url.path + "relay HTTP/1.1\r\nHost: " + url.authority +
               "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
-              "Sec-WebSocket-Protocol: iroh-relay-v3\r\nSec-WebSocket-Key: " + key + "\r\n\r\n");
+              "Sec-WebSocket-Protocol: iroh-relay-v3\r\nSec-WebSocket-Key: " + key + "\r\n" + auth + "\r\n");
         auto fields = headers(until, true);
         if (fields["sec-websocket-accept"] != base64(digest, 20) ||
             fields["sec-websocket-protocol"] != "iroh-relay-v3" ||
@@ -387,11 +393,13 @@ struct Relay::Impl : Https {
     }
 };
 
-Relay::Relay(Identity& identity, const std::string& url, const std::string& ca, uint32_t timeout)
-    : impl_(std::make_unique<Impl>(url, timeout)) {
+std::string relay_url(const std::string& url) { return Url(url).canonical; }
+
+Relay::Relay(Identity& identity, const RelayConfig& config, uint32_t timeout)
+    : impl_(std::make_unique<Impl>(config.url, timeout)) {
     auto until = now() + impl_->timeout;
-    impl_->connect_tls(ca, until);
-    impl_->upgrade(until);
+    impl_->connect_tls(config.ca_bundle, until);
+    impl_->upgrade(until, config.auth_token);
     impl_->authenticate(identity, until);
 }
 

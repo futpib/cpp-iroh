@@ -21,31 +21,54 @@ async fn relay(cert_path: &str) {
             .with_single_cert(vec![der.clone()], key.into())
             .unwrap();
     std::fs::write(cert_path, der.as_ref()).unwrap();
-    let listener = std::net::TcpListener::bind((bind_ip, 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let name = if bind_ip.is_loopback() {
-        "localhost"
-    } else {
-        &host
-    };
-    let url = format!("https://{name}:{port}/");
-    let mut relay = RelayConfig::new((bind_ip, 0));
-    relay.tls = Some(
-        TlsConfig::from_https_listener(listener, CertConfig::Manual { server_config }).unwrap(),
-    );
-    relay.min_protocol_version = iroh_relay::http::ProtocolVersion::V3;
-    relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
-    let mut config = ServerConfig::default();
-    config.relay = Some(relay);
-    config.quic = Some(QuicConfig::new((bind_ip, 0)));
-    let server = Server::spawn(config).await.unwrap();
-    std::fs::write(
-        format!("{cert_path}.port"),
-        server.quic_addr().unwrap().port().to_string(),
-    )
-    .unwrap();
-    println!("{url}");
-    std::future::pending::<()>().await;
+    let mut port = 0;
+    loop {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_reuseaddr(true).unwrap();
+        socket.bind((bind_ip, port).into()).unwrap();
+        let listener = socket.listen(128).unwrap().into_std().unwrap();
+        port = listener.local_addr().unwrap().port();
+        let name = if bind_ip.is_loopback() {
+            "localhost"
+        } else {
+            &host
+        };
+        let url = format!("https://{name}:{port}/");
+        let mut relay = RelayConfig::new((bind_ip, 0));
+        relay.tls = Some(
+            TlsConfig::from_https_listener(
+                listener,
+                CertConfig::Manual {
+                    server_config: server_config.clone(),
+                },
+            )
+            .unwrap(),
+        );
+        relay.min_protocol_version = iroh_relay::http::ProtocolVersion::V3;
+        relay.relay_urls = Some(RelayUrls::new([url.parse().unwrap()]).unwrap());
+        let mut config = ServerConfig::default();
+        config.relay = Some(relay);
+        config.quic = Some(QuicConfig::new((bind_ip, 0)));
+        let server = Server::spawn(config).await.unwrap();
+        std::fs::write(
+            format!("{cert_path}.port"),
+            server.quic_addr().unwrap().port().to_string(),
+        )
+        .unwrap();
+        println!("{url}");
+        if env::var_os("IROH_TEST_RESTART").is_none() {
+            std::future::pending::<()>().await;
+        }
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 {
+            return;
+        }
+        server.shutdown().await.unwrap();
+        println!("down");
+        if std::io::stdin().read_line(&mut line).unwrap() == 0 {
+            return;
+        }
+    }
 }
 
 fn discovery(mode: &str, path: &str) {
@@ -74,8 +97,9 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
                 let paths = c.paths();
-                if paths.iter().any(|p| p.is_selected() && !p.is_relay()) {
-                    assert!(paths.iter().any(|p| p.is_relay()));
+                if paths.iter().any(|p| p.is_selected() && !p.is_relay())
+                    && paths.iter().any(|p| p.is_relay())
+                {
                     eprintln!("Rust selected direct path alongside relay");
                     return;
                 }
@@ -95,6 +119,13 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
 
 #[tokio::main]
 async fn main() {
+    if let Ok(filter) = env::var("IROH_TEST_LOG") {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::io::stderr)
+            .init();
+    }
     let args: Vec<_> = env::args().collect();
     if matches!(args[1].as_str(), "publish" | "resolve") {
         return discovery(&args[1], &args[2]);
@@ -147,7 +178,12 @@ async fn main() {
         tokio::time::timeout(Duration::from_secs(8), ep.online())
             .await
             .unwrap();
-        address.with_relay_url(url)
+        let addr = address.with_relay_url(url);
+        if env::var_os("IROH_TEST_DIRECT_FIRST").is_some() {
+            addr.with_ip_addr(bound)
+        } else {
+            addr
+        }
     } else {
         address.with_ip_addr(bound)
     });

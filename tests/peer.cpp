@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
         bool multi = argv[1] == "multi"sv;
         if (multi || (serve && argc == 4)) ep.listen({std::string(alpn)});
         auto advertised = ep.addr();
-        if (upgrade) advertised.addresses.clear();
+        if (upgrade && !std::getenv("IROH_TEST_DIRECT_FIRST")) advertised.addresses.clear();
         std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << advertised.ticket() << std::endl;
         if (multi) {
             std::vector<iroh::Connection> all;
@@ -115,6 +115,13 @@ int main(int argc, char** argv) {
         if (upgrade && !std::getenv("IROH_TEST_BLOCKED")) {
             check(c.multipath());
             c.wait_direct();
+            if (std::getenv("IROH_TEST_DIRECT_FIRST")) {
+                for (int i = 0; i < 300 && c.paths().size() < 2; ++i)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                auto paths = c.paths();
+                check(paths.size() >= 2);
+                if (!serve) check(!paths.front().is_relay() && paths.front().id == 0);
+            }
             bool relay = false, direct = false;
             for (auto& path : c.paths()) {
                 relay |= path.is_relay() && !path.selected;

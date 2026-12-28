@@ -172,6 +172,10 @@ def relayed():
                         print("Testing upgrades from relay-only tickets to direct paths", flush=True)
                         for server, client in [(RUST, CPP), (CPP, RUST)]:
                             exchange(server, client, "127.0.0.1")
+                        with patch.dict(os.environ, IROH_TEST_DIRECT_FIRST="1"):
+                            print("Testing UDP first with trusted relay backup", flush=True)
+                            exchange(RUST, CPP, "127.0.0.1")
+                            exchange(CPP, RUST, "127.0.0.1")
                         with patch.dict(os.environ, IROH_TEST_QAD_PORT=Path(cert + ".port").read_text()):
                             exchange(CPP, CPP, "127.0.0.1")
                         with sp.Popen([RUST, "relay", cert + ".other"], stdout=sp.PIPE, text=True) as other:
