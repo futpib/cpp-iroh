@@ -101,6 +101,12 @@ def relayed():
 
 if __name__ == "__main__":
     os.environ.pop("IROH_TEST_RELAY", None)
+    os.environ.pop("IROH_TEST_CLASSICAL", None)
+    with patch.dict(os.environ, IROH_TEST_CLASSICAL="1"):
+        exchange(RUST, CPP, "127.0.0.1")
+        exchange(CPP, RUST, "127.0.0.1")
+        print("Classical X25519 fallback OK", flush=True)
+    print("Testing X25519MLKEM768", flush=True)
     for ip in ["127.0.0.1", "::1"]:
         exchange(RUST, CPP, ip)
         exchange(CPP, RUST, ip)

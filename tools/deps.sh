@@ -16,6 +16,7 @@ fetch() {
 }
 fetch ngtcp2 ngtcp2/ngtcp2 5fcdec946ee8d1dcf1ebb55cb71ae6d228e28d5e # 1.27.1
 fetch picotls h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce
+fetch mlkem pq-code-package/mlkem-native 4d69d6b0358e678e3a694ea1bb8404a41770f68e # picotls submodule
 fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.23
 
 fetch blake3 BLAKE3-team/BLAKE3 8b829b697fa4cfe35de35e9aa8c20b56266cb091 # 1.8.3
@@ -48,8 +49,8 @@ s=../sodium/src/libsodium
 "${compile[@]}" -I../generated -I"$n/lib/includes" -I"$n/lib" -I"$n/crypto/includes" -I"$n/crypto" \
     -I"$p/include" -DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_UNISTD_H \
     -DPTLS_OPENSSL_HAVE_CHACHA20_POLY1305 "$n"/lib/*.c "$n/crypto/shared.c" ../generated/ngtcp2_picotls.c
-"${compile[@]}" -I../generated -I"$p/include" -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
-    "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,aes128,aes256,chacha20,random}.c \
+"${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
+    "$p"/lib/{picotls,hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
 "${compile[@]}" -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
 "${compile[@]}" -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
@@ -71,5 +72,5 @@ mkdir -p mbed
     cat ../blake3/LICENSE_CC0 ../mbedtls/LICENSE
     cat "$n/COPYING" ../sodium/LICENSE
     head -n 21 "$p/lib/picotls.c"
-    cat "$p/deps/cifra/COPYING"
+    cat "$p/deps/cifra/COPYING" ../mlkem/LICENSE
 } > ../NOTICES

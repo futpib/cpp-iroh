@@ -571,6 +571,9 @@ Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) 
 Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std::move(session)) {}
 EndpointId Connection::remote_id() const { return session_->tls.peer; }
 std::string Connection::alpn() const { return session_->tls.alpn; }
+bool Connection::hybrid_key_exchange() const {
+    return ptls_get_negotiated_group(session_->tls.ctx.ptls) == PTLS_GROUP_X25519MLKEM768;
+}
 Stream Connection::open_bi() { return Stream(session_, session_->open(false)); }
 Stream Connection::open_uni() { return Stream(session_, session_->open(true)); }
 Stream Connection::accept_bi() { return Stream(session_, session_->accept(false)); }

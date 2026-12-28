@@ -61,6 +61,17 @@ async fn main() {
         .map(|v| v.parse::<iroh::RelayUrl>().unwrap());
     let relayed = url.is_some();
     let mut builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled);
+    let mut provider = std::sync::Arc::unwrap_or_clone(iroh::tls::default_provider());
+    let group = if env::var_os("IROH_TEST_CLASSICAL").is_some() {
+        "X25519"
+    } else {
+        "X25519MLKEM768"
+    };
+    provider
+        .kx_groups
+        .retain(|g| format!("{:?}", g.name()) == group);
+    assert!(!provider.kx_groups.is_empty());
+    builder = builder.crypto_provider(std::sync::Arc::new(provider));
     if let Some(url) = &url {
         let cert = std::fs::read(env::var("IROH_TEST_CA").unwrap()).unwrap();
         let relay = iroh::RelayConfig::new(url.clone(), None);

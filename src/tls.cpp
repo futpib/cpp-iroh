@@ -109,7 +109,7 @@ int collected(ptls_t* tls, ptls_handshake_properties_t* props, ptls_raw_extensio
 
 void Tls::init(ngtcp2_conn* conn, Identity& local, bool server, std::string_view name,
                std::optional<EndpointId> pin) {
-    static ptls_key_exchange_algorithm_t* exchanges[] = {&ptls_minicrypto_x25519, nullptr};
+    static ptls_key_exchange_algorithm_t* exchanges[] = {&ptls_minicrypto_x25519mlkem768, &ptls_minicrypto_x25519, nullptr};
     static ptls_cipher_suite_t* suites[] = {&ptls_minicrypto_chacha20poly1305sha256, nullptr};
     static const uint16_t algos[] = {PTLS_SIGNATURE_ED25519, UINT16_MAX};
     static ptls_verify_certificate_t verifier{certificate, algos};

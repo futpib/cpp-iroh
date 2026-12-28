@@ -65,6 +65,7 @@ class Connection {
 public:
     EndpointId remote_id() const;
     std::string alpn() const;
+    bool hybrid_key_exchange() const;
     Stream open_bi();
     Stream open_uni();
     Stream accept_bi();

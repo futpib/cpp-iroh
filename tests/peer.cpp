@@ -25,6 +25,7 @@ int main(int argc, char** argv) {
             : ep.connect(iroh::EndpointAddr::parse(argv[4]), alpn);
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
+        check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
         if (serve) {
             auto bi = c.accept_bi();
             auto data = bi.read_to_end(4 << 20);
