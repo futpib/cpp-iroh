@@ -14,7 +14,7 @@ struct Traversal {
     void probe(uint64_t path, const uint8_t* data, size_t size, const sockaddr* from);
     uint64_t drive(const std::vector<Address>& local, uint64_t now);
     bool has_direct() const;
-    void prefer_direct();
+    void prefer_direct(uint64_t now);
     int open(const Address& peer);
 
     struct Candidate {

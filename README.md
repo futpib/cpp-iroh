@@ -82,4 +82,6 @@ Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microsecond
 
 To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
 
+Run `make test-nat` to exercise the cloned Rust workspace with two separate Linux NAT routers, filtered forwarding and a local HTTPS/QAD relay. The test starts with relay-only tickets, checks the translated addresses and direct traffic, and repeats with UDP blocked from the outset or cut off 256 KiB into the exchange. Set `IROH_TEST_REFERENCE_BASELINE=1` to add the Rust-to-Rust path loss control. This test requires unprivileged user and network namespaces, iproute2, nftables and util-linux. It creates only disposable network namespaces and refuses to configure an existing network. It models real kernel packet filtering and address translation locally. Public ISP behavior can differ.
+
 The [dependency build](tools/deps.sh) selects picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts picoquic for mutual raw public keys and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.

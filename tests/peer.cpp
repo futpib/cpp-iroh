@@ -11,13 +11,22 @@ static void check(bool ok) {
 
 static void check_transfer(iroh::Connection& c) {
     if (!std::getenv("IROH_TEST_UPGRADE")) return;
+    bool lost = std::getenv("IROH_TEST_LOSS");
+    bool blocked = std::getenv("IROH_TEST_BLOCKED");
     for (auto& path : c.paths()) {
+        if (lost || blocked) {
+            if (path.is_relay() && path.bytes_sent >= 700000 && path.bytes_received >= 700000) {
+                std::cerr << "Relay carried " << path.bytes_sent << " / " << path.bytes_received << " bytes\n";
+                return;
+            }
+            continue;
+        }
         if (!path.is_relay() && path.selected && path.bytes_sent >= 1048576 && path.bytes_received >= 1048576) {
             std::cerr << "MiB in each direction via " << path.remote.ip << '\n';
             return;
         }
     }
-    throw iroh::Error("missing direct traffic");
+    throw iroh::Error("missing expected path traffic");
 }
 
 static void migrate(iroh::Connection& c) {
@@ -61,7 +70,7 @@ int main(int argc, char** argv) {
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = argv[2];
         iroh::Endpoint ep({argv[3], 0});
-        ep.set_timeout(8000);
+        ep.set_timeout(std::getenv("IROH_TEST_LOSS") ? 12000 : 8000);
         bool upgrade = std::getenv("IROH_TEST_UPGRADE");
         if (auto url = std::getenv("IROH_TEST_RELAY")) {
             auto ca = std::getenv("IROH_TEST_CA");
@@ -74,6 +83,7 @@ int main(int argc, char** argv) {
                     auto observed = ep.observed_addr();
                     if (!observed) throw iroh::Error("no observed address");
                     std::cerr << "QAD observed " << observed->ip << ":" << observed->port << '\n';
+                    if (auto wan = std::getenv("IROH_TEST_WAN")) check(observed->ip == wan);
                     if (ep.local_addr().ip == "127.0.0.1") check(*observed == ep.local_addr());
                 }
             }
@@ -102,13 +112,16 @@ int main(int argc, char** argv) {
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
-        if (upgrade) {
+        if (upgrade && !std::getenv("IROH_TEST_BLOCKED")) {
             check(c.multipath());
             c.wait_direct();
             bool relay = false, direct = false;
             for (auto& path : c.paths()) {
                 relay |= path.is_relay() && !path.selected;
-                direct |= !path.is_relay() && path.selected;
+                if (!path.is_relay() && path.selected) {
+                    if (auto wan = std::getenv("IROH_TEST_REMOTE_WAN")) check(path.remote.ip == wan);
+                    direct = true;
+                }
             }
             check(direct && relay);
             std::cerr << "C++ direct path validated, relay in reserve\n";

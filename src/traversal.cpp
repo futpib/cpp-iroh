@@ -15,7 +15,7 @@ bool loopback(const sockaddr* addr) {
 }
 
 bool usable(picoquic_path_t* p) {
-    return !p->path_is_demoted && p->first_tuple->challenge_verified && p->nb_retransmit < 2;
+    return !p->path_is_demoted && !p->is_abandon_requested && p->first_tuple->challenge_verified && p->nb_retransmit < 2;
 }
 
 bool relayed(picoquic_path_t* p) {
@@ -176,8 +176,27 @@ bool Traversal::has_direct() const {
     return false;
 }
 
-void Traversal::prefer_direct() {
+void Traversal::prefer_direct(uint64_t now) {
     if (!conn_->is_multipath_enabled) return;
+    // A peer may still return ACKs over a broken direct path even when our
+    // packets reach it via the relay. Retire that path on both sides after
+    // repeated PTOs and a full grace period with no incoming packets.
+    bool have_relay = false;
+    for (int i = 0; i < conn_->nb_paths; ++i) {
+        auto p = conn_->path[i];
+        if (relayed(p) && p->first_tuple->challenge_verified && !p->path_is_demoted &&
+            !p->is_abandon_requested && p->first_tuple->p_remote_cnxid) have_relay = true;
+    }
+    if (have_relay) {
+        for (int i = 0; i < conn_->nb_paths; ++i) {
+            auto p = conn_->path[i];
+            if (relayed(p) || p->path_is_demoted || p->is_abandon_requested ||
+                !p->first_tuple->challenge_verified || p->nb_retransmit < 3) continue;
+            auto grace = std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
+            if (p->last_packet_received_at && now >= p->last_packet_received_at + grace)
+                picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
+        }
+    }
     bool direct = has_direct();
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto path = conn_->path[i];
@@ -192,7 +211,7 @@ void Traversal::prefer_direct() {
 int Traversal::open(const Address& address) {
     if (!conn_->client_mode || !conn_->is_multipath_enabled) return -1;
     NetAddr to(address);
-    if (synthetic(to.ptr()) || !address.port) return -1;
+    if (to.storage.ss_family != bind_.storage.ss_family || synthetic(to.ptr()) || !address.port) return -1;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto p = conn_->path[i];
         if (!p->path_is_demoted && !picoquic_compare_addr(to.ptr(),
@@ -202,7 +221,7 @@ int Traversal::open(const Address& address) {
 }
 
 uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now) {
-    prefer_direct();
+    prefer_direct(now);
     if (!conn_->is_multipath_enabled || !conn_->local_parameters.n0_max_addresses ||
         !conn_->remote_parameters.n0_max_addresses) return UINT64_MAX;
     update_local(local);

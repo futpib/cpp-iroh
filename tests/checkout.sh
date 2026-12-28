@@ -10,6 +10,3 @@ for name in iroh iroh-base iroh-dns iroh-relay; do
     args+=(--config "patch.crates-io.$name.path='$repo/$name'")
 done
 CARGO_PROFILE_DEV_DEBUG=0 cargo build --manifest-path build/reference/Cargo.toml "${args[@]}"
-export IROH_REFERENCE=build/reference/target/debug/iroh-reference
-python3 tests/interop.py
-python3 tests/discovery.py

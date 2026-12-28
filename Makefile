@@ -46,6 +46,14 @@ install: build/libiroh.a
 clean:
 	rm -rf build tests/reference/target
 
-.PHONY: test-checkout
-test-checkout: check build/peer build/discovery
+CHECKOUT = build/reference/target/debug/iroh-reference
+.PHONY: test-checkout reference-checkout test-nat
+reference-checkout:
 	bash tests/checkout.sh
+
+test-checkout: check build/peer build/discovery reference-checkout
+	IROH_REFERENCE=$(CHECKOUT) python3 tests/interop.py
+	IROH_REFERENCE=$(CHECKOUT) python3 tests/discovery.py
+
+test-nat: build/peer reference-checkout
+	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/nat.py

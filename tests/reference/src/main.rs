@@ -70,7 +70,7 @@ fn discovery(mode: &str, path: &str) {
 }
 
 async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
-    if env::var_os("IROH_TEST_UPGRADE").is_some() {
+    if env::var_os("IROH_TEST_UPGRADE").is_some() && env::var_os("IROH_TEST_BLOCKED").is_none() {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
                 let paths = c.paths();
@@ -152,7 +152,12 @@ async fn main() {
         address.with_ip_addr(bound)
     });
     println!("{} {} {}", ep.id(), bound.port(), ticket);
-    tokio::time::timeout(Duration::from_secs(15), async {
+    let deadline = if env::var_os("IROH_TEST_LOSS").is_some() {
+        45
+    } else {
+        15
+    };
+    tokio::time::timeout(Duration::from_secs(deadline), async {
         if args[1] == "serve" {
             let c = ep.accept().await.unwrap().await.unwrap();
             println!("peer {}", c.remote_id());
