@@ -2,6 +2,7 @@
 """Run real UDP hole punching behind two private, stateful Linux NATs."""
 
 from contextlib import ExitStack, contextmanager
+import itertools
 import json
 import os
 from pathlib import Path
@@ -124,8 +125,9 @@ def line(proc):
 
 
 @contextmanager
-def start(cmd, env=None):
-    with sp.Popen(cmd, env=env, stdout=sp.PIPE, text=True) as proc:
+def start(cmd, env=None, interactive=False):
+    options = {"stdin": sp.PIPE, "bufsize": 0} if interactive else {"text": True}
+    with sp.Popen(cmd, env=env, stdout=sp.PIPE, **options) as proc:
         try:
             yield proc
         finally:
@@ -146,6 +148,53 @@ def exchange(a, b, env, server, client):
         local, remote = result.stdout.splitlines()
         assert remote == "peer " + identity and out.strip() == "peer " + local.split()[0]
         print(f"Two-NAT binary echo OK in {time.monotonic() - start_time:.2f}s", flush=True)
+
+
+zones = itertools.count(100)
+
+
+def remap(a, b, env, server, client=CPP, move_server=False):
+    who = "server" if move_server else "client"
+    print(f"Changing the {who} UDP mapping during a stream from {client} to {server}", flush=True)
+    server_env = dict(env, IROH_TEST_WAN=a[3], IROH_TEST_REMOTE_WAN=b[3], IROH_TEST_SPLIT="1")
+    client_env = dict(env, IROH_TEST_WAN=b[3], IROH_TEST_REMOTE_WAN=a[3], IROH_TEST_SPLIT="1")
+    (server_env if move_server else client_env)["IROH_TEST_REMAP"] = "1"
+    net = a if move_server else b
+    with start(command(a, server, "serve"), server_env, interactive=True) as listener:
+        identity, _, ticket = line(listener).decode().split()
+        with start(command(b, client, "dial", ticket), client_env, interactive=True) as dialer:
+            client_id = line(dialer).decode().split()[0]
+            assert line(dialer).decode() == "peer " + identity
+            assert line(listener).decode() == "peer " + client_id
+            moving = listener if move_server else dialer
+            action, old = line(moving).decode().split()
+            assert action == "remap"
+            zone = next(zones)
+            port = 45000 + zone * 2
+            if port == int(old):
+                port += 1
+            # A fresh conntrack zone gives existing UDP flows a new mapping.
+            # Leave the relay's TCP connection in the original zone.
+            run(*net[2], "nft", "-f", "-", input=f"""
+table ip remap {{
+    chain zone {{
+        type filter hook prerouting priority raw; policy accept;
+        ip saddr {net[1]} meta l4proto udp ct zone set {zone}
+        ip daddr {net[3]} udp dport {port} ct zone set {zone}
+        ip daddr {net[3]} udp dport {old} drop
+    }}
+    chain translate {{
+        type nat hook postrouting priority srcnat - 5; policy accept;
+        ip saddr {net[1]} meta l4proto udp counter snat to {net[3]}:{port}
+    }}
+}}
+""")
+            try:
+                moving.stdin.write(f"{port}\n".encode())
+                assert dialer.wait(timeout=20) == 0 and listener.wait(timeout=10) == 0
+                print("Relearned mapping, verified new direct path and same-stream binary echo OK", flush=True)
+            finally:
+                run(*net[2], "nft", "delete", "table", "ip", "remap")
 
 
 def disrupt(a, b, env, server, client, quota):
@@ -190,6 +239,9 @@ def main():
         exchange(a, b, env, CPP, CPP)
         exchange(a, b, env, RUST, CPP)
         exchange(a, b, env, CPP, RUST)
+        remap(a, b, env, CPP)
+        remap(a, b, env, RUST)
+        remap(a, b, env, CPP, RUST, move_server=True)
         disrupt(a, b, env, RUST, CPP, 0)
         disrupt(a, b, env, CPP, CPP, 256)
         disrupt(a, b, env, RUST, CPP, 256)

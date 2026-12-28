@@ -147,6 +147,7 @@ public:
     // Prefer UDP, choose among trusted relays, and exchange candidates with peers.
     void set_relays(const std::vector<RelayConfig>& relays);
     std::optional<Address> observed_addr() const;
+    void network_change();
     void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;

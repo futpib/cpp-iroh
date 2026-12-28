@@ -572,8 +572,17 @@ struct Socket {
                     for (auto& link : links) {
                         if (auto q = link->discovery()) {
                             auto port = sockets.find(q->family());
-                            if (port) next_probe = std::min(next_probe, q->drive(picoquic_current_time(),
-                                                                               port->fd.value, port->local));
+                            if (!port) continue;
+                            auto t = picoquic_current_time();
+                            auto old = q->observed();
+                            next_probe = std::min(next_probe, q->drive(t, port->fd.value, port->local));
+                            auto mapped = q->observed();
+                            if (old && mapped && old != mapped) {
+                                for (auto& [c, s] : sessions) {
+                                    if (s->ready && !s->closed && s->relay_index && links[*s->relay_index]->online())
+                                        s->traversal.mapping_changed(*port, t);
+                                }
+                            }
                         }
                     }
                     auto routes = advertised();
@@ -711,6 +720,13 @@ void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
 std::optional<Address> Endpoint::observed_addr() const {
     std::lock_guard guard(socket_->mutex);
     return socket_->observed();
+}
+
+void Endpoint::network_change() {
+    std::lock_guard guard(socket_->mutex);
+    for (auto& link : socket_->links)
+        if (auto q = link->discovery()) q->refresh();
+    socket_->wake();
 }
 
 void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
@@ -910,7 +926,7 @@ std::vector<Path> Connection::paths() const {
     std::vector<Path> paths;
     for (int i = 0; i < c->nb_paths; ++i) {
         auto p = c->path[i];
-        if (p->path_is_demoted || !p->first_tuple->challenge_verified) continue;
+        if (p->path_is_demoted || p->is_abandon_requested || !p->first_tuple->challenge_verified) continue;
         Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
                   p->smoothed_rtt, p->bytes_sent, p->received};
         auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);

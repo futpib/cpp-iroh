@@ -61,8 +61,52 @@ static std::optional<iroh::Address> migrate(iroh::Connection& c, iroh::Endpoint&
     throw iroh::Error("new path did not validate");
 }
 
-static void echo(iroh::Connection c) {
+static void remap(iroh::Endpoint& ep, iroh::Connection& c) {
+    auto initial = ep.observed_addr();
+    check(initial.has_value());
+    uint64_t previous = 0;
+    for (int i = 0; i < 100 && !previous; ++i) {
+        for (auto& path : c.paths())
+            if (!path.is_relay() && path.selected && path.bytes_received >= 1024) previous = path.id;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(previous != 0);
+    std::cout << "remap " << initial->port << std::endl;
+    uint16_t port;
+    if (!(std::cin >> port) || port == initial->port) throw iroh::Error("missing new NAT port");
+    ep.network_change();
+    for (int i = 0; i < 600; ++i) {
+        auto current = ep.observed_addr();
+        if (current && current->ip == initial->ip && current->port == port) {
+            for (auto& path : c.paths()) {
+                if (!path.is_relay() && path.selected && path.id != previous) {
+                    std::cerr << "New direct path after NAT changed to port " << port << '\n';
+                    return;
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw iroh::Error("no direct path after NAT changed");
+}
+
+static std::string prefix(iroh::Stream& s) {
+    std::string data;
+    while (data.size() < 1024) {
+        auto block = s.read(1024 - data.size());
+        check(!block.empty());
+        data += block;
+    }
+    return data;
+}
+
+static void echo(iroh::Connection c, iroh::Endpoint ep) {
     auto bi = c.accept_bi();
+    if (std::getenv("IROH_TEST_SPLIT")) {
+        auto first = prefix(bi);
+        if (std::getenv("IROH_TEST_REMAP")) remap(ep, c);
+        bi.write_all(first);
+    }
     auto data = bi.read_to_end(4 << 20);
     bi.write_all(data);
     bi.finish();
@@ -185,7 +229,7 @@ int main(int argc, char** argv) {
                 std::cout << "peer " << all.back().remote_id().hex() << std::endl;
             }
             std::vector<std::thread> handlers;
-            for (auto& c : all) handlers.emplace_back(echo, c);
+            for (auto& c : all) handlers.emplace_back(echo, c, ep);
             for (auto& t : handlers) t.join();
             return 0;
         }
@@ -219,16 +263,18 @@ int main(int argc, char** argv) {
         if (std::getenv("IROH_TEST_CONTROL")) {
             controls(c, serve);
         } else if (serve) {
-            echo(c);
+            echo(c, ep);
         } else {
             std::string data;
             for (unsigned i = 0; i < 1048576; ++i) data += char(i);
             auto bi = c.open_bi();
             bi.write_all(std::string_view(data).substr(0, 1024));
+            auto first = std::getenv("IROH_TEST_SPLIT") ? prefix(bi) : std::string{};
+            if (std::getenv("IROH_TEST_REMAP")) remap(ep, c);
             auto local = migrate(c, ep, argv[4]);
             bi.write_all(std::string_view(data).substr(1024));
             bi.finish();
-            check(bi.read_to_end(data.size()) == data);
+            check(first + bi.read_to_end(data.size()) == data);
             auto uni = c.open_uni();
             uni.write_all("uni\0stream"sv);
             uni.finish();

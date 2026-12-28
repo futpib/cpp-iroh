@@ -189,6 +189,23 @@ bool Traversal::has_direct() const {
     return false;
 }
 
+void Traversal::mapping_changed(UdpPort& port, uint64_t now) {
+    if (!conn_->is_multipath_enabled) return;
+    bool backup = false;
+    for (int i = 0; i < conn_->nb_paths; ++i) {
+        auto p = conn_->path[i];
+        if (relayed(p) && usable(p) && p->first_tuple->p_remote_cnxid) backup = true;
+    }
+    if (!backup) return;
+    for (int i = 0; i < conn_->nb_paths; ++i) {
+        auto p = conn_->path[i];
+        if (!p->path_is_demoted && !p->is_abandon_requested &&
+            port.local.matches(reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr)))
+            picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
+    }
+    next_round_ = 0;
+}
+
 void Traversal::prefer_direct(uint64_t now, bool relay_online) {
     if (!conn_->is_multipath_enabled) return;
     // A peer may still return ACKs over a broken direct path even when our
@@ -229,7 +246,7 @@ int Traversal::open(const Address& address, UdpPort* source) {
         return -1;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto p = conn_->path[i];
-        if (!p->path_is_demoted && !picoquic_compare_addr(to.ptr(),
+        if (!p->path_is_demoted && !p->is_abandon_requested && !picoquic_compare_addr(to.ptr(),
             reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr)) &&
             !picoquic_compare_addr(source->local.ptr(), reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr))) return 0;
     }

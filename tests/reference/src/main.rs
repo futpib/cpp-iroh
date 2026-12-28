@@ -328,6 +328,11 @@ async fn main() {
                 return controls(&c, true).await;
             }
             let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            if env::var_os("IROH_TEST_SPLIT").is_some() {
+                let mut first = [0; 1024];
+                rx.read_exact(&mut first).await.unwrap();
+                tx.write_all(&first).await.unwrap();
+            }
             let data = rx.read_to_end(4 << 20).await.unwrap();
             tx.write_all(&data).await.unwrap();
             tx.finish().unwrap();
@@ -356,9 +361,17 @@ async fn main() {
             }
             let (mut tx, mut rx) = c.open_bi().await.unwrap();
             let data: Vec<u8> = (0..1_048_576).map(|i| i as u8).collect();
-            tx.write_all(&data).await.unwrap();
+            let mut remaining = &data[..];
+            if env::var_os("IROH_TEST_SPLIT").is_some() {
+                tx.write_all(&data[..1024]).await.unwrap();
+                let mut first = [0; 1024];
+                rx.read_exact(&mut first).await.unwrap();
+                assert_eq!(&first, &data[..1024]);
+                remaining = &data[1024..];
+            }
+            tx.write_all(remaining).await.unwrap();
             tx.finish().unwrap();
-            assert_eq!(rx.read_to_end(data.len()).await.unwrap(), data);
+            assert_eq!(rx.read_to_end(data.len()).await.unwrap(), remaining);
             let mut tx = c.open_uni().await.unwrap();
             tx.write_all(b"uni\0stream").await.unwrap();
             tx.finish().unwrap();
