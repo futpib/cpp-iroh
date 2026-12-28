@@ -14,8 +14,12 @@ bool loopback(const sockaddr* addr) {
     return !memcmp(&reinterpret_cast<const sockaddr_in6*>(addr)->sin6_addr, v6, 16);
 }
 
+bool validated(picoquic_path_t* p) {
+    return !p->path_is_demoted && !p->is_abandon_requested && p->first_tuple->challenge_verified;
+}
+
 bool usable(picoquic_path_t* p) {
-    return !p->path_is_demoted && !p->is_abandon_requested && p->first_tuple->challenge_verified && p->nb_retransmit < 2;
+    return validated(p) && p->nb_retransmit < 2;
 }
 
 bool relayed(picoquic_path_t* p) {
@@ -206,36 +210,46 @@ void Traversal::mapping_changed(UdpPort& port, uint64_t now) {
     next_round_ = 0;
 }
 
-void Traversal::prefer_direct(uint64_t now, bool relay_online) {
-    if (!conn_->is_multipath_enabled) return;
+void Traversal::network_change() {
+    if (!conn_->is_multipath_enabled || has_direct()) return;
+    next_round_ = 0;
+    // Servers prompt a new round by refreshing their advertised candidates.
+    if (!conn_->client_mode) {
+        for (auto& c : local_) send_address(picoquic_n0_remove, c.seq, c.address);
+        local_.clear();
+    }
+}
+
+uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
+    uint64_t next = UINT64_MAX;
+    if (!conn_->is_multipath_enabled) return next;
     // A peer may still return ACKs over a broken direct path even when our
     // packets reach it via the relay. Retire that path on both sides after
     // repeated PTOs and a full grace period with no incoming packets.
     bool have_relay = false;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto p = conn_->path[i];
-        if (relayed(p) && p->first_tuple->challenge_verified && !p->path_is_demoted &&
-            !p->is_abandon_requested && p->first_tuple->p_remote_cnxid) have_relay = true;
+        if (relayed(p) && validated(p) && p->first_tuple->p_remote_cnxid) have_relay = true;
     }
     if (have_relay && relay_online) {
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
-            if (relayed(p) || p->path_is_demoted || p->is_abandon_requested ||
-                !p->first_tuple->challenge_verified || p->nb_retransmit < 3) continue;
-            auto grace = std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
-            if (p->last_packet_received_at && now >= p->last_packet_received_at + grace)
-                picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
+            if (relayed(p) || !validated(p) || p->nb_retransmit < 3 || !p->last_packet_received_at) continue;
+            auto expires = p->last_packet_received_at + std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
+            if (now >= expires) picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
+            else next = std::min(next, expires);
         }
     }
     bool direct = has_direct();
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto path = conn_->path[i];
-        if (!usable(path)) continue;
+        if (!validated(path)) continue;
         bool backup = direct && relayed(path);
         if (backup != bool(path->path_is_backup))
             picoquic_set_path_status(conn_, path->unique_path_id,
                                      backup ? picoquic_path_status_backup : picoquic_path_status_available);
     }
+    return next;
 }
 
 int Traversal::open(const Address& address, UdpPort* source) {
@@ -258,12 +272,12 @@ int Traversal::open(const Address& address, UdpPort* source) {
 }
 
 uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now, bool relay_online) {
-    prefer_direct(now, relay_online);
+    auto next = prefer_direct(now, relay_online);
     if (!conn_->is_multipath_enabled || !conn_->local_parameters.n0_max_addresses ||
-        !conn_->remote_parameters.n0_max_addresses) return UINT64_MAX;
+        !conn_->remote_parameters.n0_max_addresses) return next;
     update_local(local);
     if (conn_->client_mode) {
-        if (has_direct() || candidates_.empty() || local_.empty()) return UINT64_MAX;
+        if (has_direct() || candidates_.empty() || local_.empty()) return next;
         if (changed_ || now >= next_round_) {
             ++round_;
             for (auto& c : local_) send_address(picoquic_n0_reach_v4, round_, c.address);
@@ -277,7 +291,7 @@ uint64_t Traversal::drive(const std::vector<Address>& local, uint64_t now, bool 
             next_round_ = now + 15000000;
         }
     }
-    auto next = conn_->client_mode ? next_round_ : UINT64_MAX;
+    if (conn_->client_mode) next = std::min(next, next_round_);
     for (auto& c : candidates_) {
         if (c.opened || c.challenges.size() >= 9) continue;
         if (now >= c.next) {

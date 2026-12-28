@@ -808,6 +808,8 @@ std::optional<Address> Endpoint::observed_addr() const {
 void Endpoint::network_change() {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
+    for (auto& [c, s] : socket_->sessions)
+        if (s->ready && !s->closed) s->traversal.network_change();
     for (auto& link : socket_->links) {
         link->probe();
         if (auto q = link->discovery()) q->refresh();

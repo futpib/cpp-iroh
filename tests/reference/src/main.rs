@@ -336,6 +336,10 @@ async fn main() {
                 let mut first = [0; 1024];
                 rx.read_exact(&mut first).await.unwrap();
                 tx.write_all(&first).await.unwrap();
+                if env::var_os("IROH_TEST_RESTORE").is_some() {
+                    rx.read_exact(&mut first).await.unwrap();
+                    tx.write_all(&first).await.unwrap();
+                }
             }
             let data = rx.read_to_end(4 << 20).await.unwrap();
             tx.write_all(&data).await.unwrap();

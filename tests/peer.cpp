@@ -9,7 +9,7 @@ static void check(bool ok) {
     if (!ok) throw iroh::Error("interop check failed");
 }
 
-static void check_transfer(iroh::Connection& c) {
+static void check_transfer(iroh::Connection& c, std::optional<iroh::Path> before = std::nullopt) {
     if (!std::getenv("IROH_TEST_UPGRADE")) return;
     bool lost = std::getenv("IROH_TEST_LOSS");
     bool blocked = std::getenv("IROH_TEST_BLOCKED");
@@ -22,6 +22,10 @@ static void check_transfer(iroh::Connection& c) {
             continue;
         }
         if (!path.is_relay() && path.selected && path.bytes_sent >= 1048576 && path.bytes_received >= 1048576) {
+            if (before && before->id == path.id) {
+                check(path.bytes_sent >= before->bytes_sent + 1048576 - 2048);
+                check(path.bytes_received >= before->bytes_received + 1048576 - 2048);
+            }
             std::cerr << "MiB in each direction via " << path.remote.ip << '\n';
             return;
         }
@@ -100,12 +104,42 @@ static std::string prefix(iroh::Stream& s) {
     return data;
 }
 
+static iroh::Path restore(iroh::Endpoint& ep, iroh::Connection& c, iroh::Stream& stream, std::string_view data) {
+    uint64_t received = 0;
+    bool direct = false;
+    for (auto& path : c.paths()) {
+        if (path.is_relay()) received = path.bytes_received;
+        else if (path.selected) direct = true;
+    }
+    check(direct);
+    std::string command;
+    std::cout << "cut" << std::endl;
+    check(bool(std::getline(std::cin, command)) && command == "cut");
+    stream.write_all(data);
+    auto echo = prefix(stream);
+    check(echo == data);
+    bool relay = false;
+    for (auto& path : c.paths())
+        if (path.is_relay() && path.bytes_received >= received + data.size()) relay = true;
+    check(relay);
+    std::cout << "restore" << std::endl;
+    check(bool(std::getline(std::cin, command)) && command == "restore");
+    ep.network_change();
+    for (int i = 0; i < 500; ++i) {
+        for (auto& path : c.paths())
+            if (!path.is_relay() && path.selected) return path;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    throw iroh::Error("direct path did not return after UDP recovery");
+}
+
 static void echo(iroh::Connection c, iroh::Endpoint ep) {
     auto bi = c.accept_bi();
     if (std::getenv("IROH_TEST_SPLIT")) {
         auto first = prefix(bi);
         if (std::getenv("IROH_TEST_REMAP")) remap(ep, c);
         bi.write_all(first);
+        if (std::getenv("IROH_TEST_RESTORE")) bi.write_all(prefix(bi));
     }
     auto data = bi.read_to_end(4 << 20);
     bi.write_all(data);
@@ -273,16 +307,25 @@ int main(int argc, char** argv) {
             auto first = std::getenv("IROH_TEST_SPLIT") ? prefix(bi) : std::string{};
             if (std::getenv("IROH_TEST_REMAP")) remap(ep, c);
             auto local = migrate(c, ep, argv[4]);
-            bi.write_all(std::string_view(data).substr(1024));
+            std::optional<iroh::Path> before;
+            size_t offset = 1024;
+            if (std::getenv("IROH_TEST_RESTORE")) {
+                before = restore(ep, c, bi, std::string_view(data).substr(offset, 1024));
+                offset += 1024;
+            }
+            bi.write_all(std::string_view(data).substr(offset));
             bi.finish();
-            check(first + bi.read_to_end(data.size()) == data);
+            if (before) {
+                check(first == std::string_view(data).substr(0, 1024));
+                check(bi.read_to_end(data.size()) == std::string_view(data).substr(offset));
+            } else check(first + bi.read_to_end(data.size()) == data);
             auto uni = c.open_uni();
             uni.write_all("uni\0stream"sv);
             uni.finish();
             check(c.accept_uni().read_to_end(10) == "uni\0stream"sv);
             c.send_datagram("datagram");
             check(c.read_datagram() == "datagram");
-            check_transfer(c);
+            check_transfer(c, before);
             if (local) {
                 auto paths = c.paths();
                 check(paths.size() == 1 && paths[0].local == *local && paths[0].id != 0);

@@ -15,7 +15,8 @@ struct Traversal {
     uint64_t drive(const std::vector<Address>& local, uint64_t now, bool relay_online);
     bool has_direct() const;
     void mapping_changed(UdpPort& port, uint64_t now);
-    void prefer_direct(uint64_t now, bool relay_online);
+    void network_change();
+    uint64_t prefer_direct(uint64_t now, bool relay_online);
     int open(const Address& peer, UdpPort* source = nullptr);
 
     struct Candidate {

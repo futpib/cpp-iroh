@@ -197,7 +197,8 @@ table ip remap {{
                 run(*net[2], "nft", "delete", "table", "ip", "remap")
 
 
-def disrupt(a, b, env, server, client, quota):
+@contextmanager
+def block(a, b, quota):
     # Drop only traffic to the other NAT on this test router. Keep the
     # relay and address discovery service reachable throughout the test.
     limit = f"quota over {quota} kbytes" if quota else ""
@@ -215,13 +216,36 @@ table ip disrupt {{
 }}
 """)
     try:
-        test = "IROH_TEST_LOSS" if quota else "IROH_TEST_BLOCKED"
-        print(f"Blocking direct UDP after {quota} KiB", flush=True)
-        exchange(a, b, dict(env, **{test: "1"}), server, client)
+        yield
         counters = run(*gateway, "nft", "list", "chain", "ip", "disrupt", "peer", capture_output=True).stdout
         assert "counter packets " in counters and "counter packets 0 " not in counters, counters
     finally:
         run(*gateway, "nft", "delete", "table", "ip", "disrupt")
+
+
+def disrupt(a, b, env, server, client, quota):
+    with block(a, b, quota):
+        test = "IROH_TEST_LOSS" if quota else "IROH_TEST_BLOCKED"
+        print(f"Blocking direct UDP after {quota} KiB", flush=True)
+        exchange(a, b, dict(env, **{test: "1"}), server, client)
+
+
+def restore(a, b, env, server):
+    print(f"Temporarily blocking direct UDP in one stream to {server}", flush=True)
+    env = dict(env, IROH_TEST_SPLIT="1", IROH_TEST_RESTORE="1")
+    with start(command(a, server, "serve"), env, interactive=True) as listener:
+        identity, _, ticket = line(listener).decode().split()
+        with start(command(b, CPP, "dial", ticket), env, interactive=True) as dialer:
+            client_id = line(dialer).decode().split()[0]
+            assert line(dialer).decode() == "peer " + identity
+            assert line(listener).decode() == "peer " + client_id
+            assert line(dialer) == b"cut"
+            with block(a, b, 0):
+                dialer.stdin.write(b"cut\n")
+                assert line(dialer) == b"restore"
+            dialer.stdin.write(b"restore\n")
+            assert dialer.wait(timeout=20) == 0 and listener.wait(timeout=10) == 0
+            print("Direct to relay to direct on one stream OK", flush=True)
 
 
 def main():
@@ -242,6 +266,8 @@ def main():
         remap(a, b, env, CPP)
         remap(a, b, env, RUST)
         remap(a, b, env, CPP, RUST, move_server=True)
+        restore(a, b, env, CPP)
+        restore(a, b, env, RUST)
         disrupt(a, b, env, RUST, CPP, 0)
         disrupt(a, b, env, CPP, CPP, 256)
         disrupt(a, b, env, RUST, CPP, 256)
