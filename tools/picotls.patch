@@ -9,9 +9,34 @@
      /**
       * if set, EOED will not be emitted or accepted
       */
+@@ -1754,6 +1756,7 @@
+  * returns the negotiated protocol (or NULL)
+  */
+ const char *ptls_get_negotiated_protocol(ptls_t *tls);
++size_t ptls_get_negotiated_protocol_length(ptls_t *tls);
+ /**
+  * sets the negotiated protocol. If protocol_len is zero, strlen(protocol) is called to determine the length of the protocol name.
+  */
 --- a/picotls.c
 +++ b/picotls.c
-@@ -1967,7 +1967,7 @@
+@@ -270,6 +270,7 @@
+      * result of ALPN
+      */
+     char *negotiated_protocol;
++    size_t negotiated_protocol_length;
+     /**
+      * offered or selected key-exchange, also retained for session tickets
+      */
+@@ -1826,7 +1827,7 @@
+         /* alpn */
+         ptls_buffer_push_block(buf, 1, {
+             if (negotiated_protocol != NULL)
+-                ptls_buffer_pushv(buf, negotiated_protocol, strlen(negotiated_protocol));
++                ptls_buffer_pushv(buf, negotiated_protocol, tls->negotiated_protocol_length);
+         });
+     });
+
+@@ -1967,7 +1968,7 @@
 
      ptls_buffer_init(&session_id, session_id_smallbuf, sizeof(session_id_smallbuf));
 
@@ -20,7 +45,17 @@
          size_t orig_off = emitter->buf->off;
          if (tls->pending_handshake_secret != NULL && !tls->ctx->omit_end_of_early_data) {
              assert(tls->state == PTLS_STATE_SERVER_EXPECT_END_OF_EARLY_DATA);
-@@ -5034,9 +5034,13 @@
+@@ -4547,7 +4548,8 @@
+         if (ticket_negotiated_protocol.len != 0) {
+             if (tls->negotiated_protocol == NULL)
+                 continue;
+-            if (!vec_is_string(ticket_negotiated_protocol, tls->negotiated_protocol))
++            if (ticket_negotiated_protocol.len != tls->negotiated_protocol_length ||
++                memcmp(ticket_negotiated_protocol.base, tls->negotiated_protocol, ticket_negotiated_protocol.len) != 0)
+                 continue;
+         } else if (tls->negotiated_protocol != NULL) {
+             continue;
+@@ -5034,9 +5036,13 @@
      if ((ret = report_unknown_extensions(tls, properties, ch->unknown_extensions)) != 0)
          goto Exit;
 
@@ -35,7 +70,7 @@
          ((!is_second_flight && tls->ctx->encrypt_ticket != NULL) || tls->ctx->pre_shared_key.identity.base != NULL)) {
          if ((ret = try_psk_handshake(tls, &psk_index, &accept_early_data, ch,
                                       ptls_iovec_init(message.base, ch->psk.hash_end - message.base), is_second_flight)) != 0) {
-@@ -5051,13 +5055,8 @@
+@@ -5051,13 +5057,8 @@
          goto Exit;
      }
 
@@ -51,7 +86,7 @@
          ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
          if (!is_second_flight) {
              assert(tls->key_schedule->generation == 0);
-@@ -5084,9 +5083,8 @@
+@@ -5084,9 +5085,8 @@
          }
      }
 
@@ -63,7 +98,16 @@
          tls->ctx->pre_shared_key.identity.base == NULL) {
          if (ch->ticket_request.new_session_count != 0) {
              tls->server.num_tickets_to_send =
-@@ -5327,14 +5325,14 @@
+@@ -5206,7 +5206,7 @@
+                 buffer_push_extension(sendbuf, PTLS_EXTENSION_TYPE_ALPN, {
+                     ptls_buffer_push_block(sendbuf, 2, {
+                         ptls_buffer_push_block(sendbuf, 1, {
+-                            ptls_buffer_pushv(sendbuf, tls->negotiated_protocol, strlen(tls->negotiated_protocol));
++                            ptls_buffer_pushv(sendbuf, tls->negotiated_protocol, tls->negotiated_protocol_length);
+                         });
+                     });
+                 });
+@@ -5327,14 +5327,14 @@
          } else {
              tls->state = PTLS_STATE_SERVER_EXPECT_END_OF_EARLY_DATA;
          }
@@ -80,7 +124,7 @@
          assert(tls->ctx->ticket_lifetime != 0);
          for (uint8_t i = 0; i < tls->server.num_tickets_to_send; ++i)
              if ((ret = send_session_ticket(tls, emitter, i)) != 0)
-@@ -5366,7 +5364,7 @@
+@@ -5366,7 +5366,7 @@
      return ret;
  }
 
@@ -89,7 +133,7 @@
  {
      int ret;
 
-@@ -5381,6 +5379,12 @@
+@@ -5381,6 +5381,12 @@
      ptls__key_schedule_update_hash(tls->key_schedule, message.base, message.len, 0);
 
      tls->state = PTLS_STATE_SERVER_POST_HANDSHAKE;
@@ -102,7 +146,36 @@
      return 0;
  }
 
-@@ -6162,7 +6166,7 @@
+@@ -5684,7 +5690,7 @@
+ int ptls_export(ptls_t *tls, ptls_buffer_t *output)
+ {
+     ptls_iovec_t negotiated_protocol =
+-        ptls_iovec_init(tls->negotiated_protocol, tls->negotiated_protocol != NULL ? strlen(tls->negotiated_protocol) : 0);
++        ptls_iovec_init(tls->negotiated_protocol, tls->negotiated_protocol != NULL ? tls->negotiated_protocol_length : 0);
+     int ret;
+
+     if (tls->state != PTLS_STATE_SERVER_POST_HANDSHAKE) {
+@@ -5978,6 +5984,11 @@
+     return tls->negotiated_protocol;
+ }
+
++size_t ptls_get_negotiated_protocol_length(ptls_t *tls)
++{
++    return tls->negotiated_protocol_length;
++}
++
+ int ptls_set_negotiated_protocol(ptls_t *tls, const char *protocol, size_t protocol_len)
+ {
+     char *duped = NULL;
+@@ -5987,6 +5998,7 @@
+
+     free(tls->negotiated_protocol);
+     tls->negotiated_protocol = duped;
++    tls->negotiated_protocol_length = duped == NULL ? 0 : (protocol_len != 0 ? protocol_len : strlen(duped));
+
+     return 0;
+ }
+@@ -6162,7 +6174,7 @@
          break;
      case PTLS_STATE_SERVER_EXPECT_FINISHED:
          if (type == PTLS_HANDSHAKE_TYPE_FINISHED && is_end_of_record) {

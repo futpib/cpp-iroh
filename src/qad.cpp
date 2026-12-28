@@ -102,7 +102,8 @@ struct Qad::Impl {
         if (kind == picoquic_callback_ready) {
             auto tls = tls_handle(c);
             auto alpn = ptls_get_negotiated_protocol(tls);
-            if (!ptls_handshake_is_complete(tls) || !alpn || strcmp(alpn, protocol)) return -1;
+            if (!ptls_handshake_is_complete(tls) || !alpn ||
+                std::string_view(alpn, ptls_get_negotiated_protocol_length(tls)) != protocol) return -1;
             self.ready = true;
         } else if (kind == picoquic_callback_path_address_observed) {
             NetAddr addr;

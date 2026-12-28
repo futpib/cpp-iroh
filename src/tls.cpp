@@ -99,7 +99,7 @@ int save_ticket(ptls_save_ticket_t*, ptls_t* tls, ptls_iovec_t input, const ptls
     auto c = static_cast<picoquic_cnx_t*>(*ptls_get_data_ptr(tls));
     auto ticket = std::make_unique<Ticket>();
     ticket->peer = auth.peer;
-    ticket->alpn = alpn;
+    ticket->alpn.assign(alpn, ptls_get_negotiated_protocol_length(tls));
     ticket->expires = picoquic_current_time() + 1000000ULL * std::min(lifetime, props->lifetime);
     ticket->early = props->early_data && props->max_early_data_size == UINT32_MAX;
     ticket->limits = c->remote_parameters;
@@ -121,7 +121,7 @@ int session_ticket(ptls_encrypt_ticket_t*, ptls_t* tls, int issue, ptls_buffer_t
         if (!auth.authenticated(tls) || !src.len || src.len > 65535) return PTLS_ALERT_INTERNAL_ERROR;
         auto ticket = std::make_unique<Ticket>();
         ticket->peer = auth.peer;
-        ticket->alpn = alpn;
+        ticket->alpn.assign(alpn, ptls_get_negotiated_protocol_length(tls));
         ticket->expires = picoquic_current_time() + 1000000ULL * lifetime;
         ticket->data.assign(src.base, src.base + src.len);
         auto& handle = ticket->handle;
@@ -135,7 +135,8 @@ int session_ticket(ptls_encrypt_ticket_t*, ptls_t* tls, int issue, ptls_buffer_t
     for (auto it = list.begin(); it != list.end(); ++it) {
         auto& ticket = **it;
         if (ticket.handle.size() != src.len || sodium_memcmp(ticket.handle.data(), src.base, src.len)) continue;
-        if (ticket.alpn != alpn || (auth.expected && !(ticket.peer == *auth.expected))) break;
+        if (ticket.alpn != std::string_view(alpn, ptls_get_negotiated_protocol_length(tls)) ||
+            (auth.expected && !(ticket.peer == *auth.expected))) break;
         if (ptls_buffer_reserve(dst, ticket.data.size())) return PTLS_ERROR_NO_MEMORY;
         memcpy(dst->base + dst->off, ticket.data.data(), ticket.data.size());
         dst->off += ticket.data.size();

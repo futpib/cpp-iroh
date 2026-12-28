@@ -202,7 +202,11 @@ async fn main() {
     if args[1] == "relay" {
         return relay(&args[2]).await;
     }
-    let alpn = args[2].as_bytes();
+    let alpn: &[u8] = if env::var_os("IROH_TEST_BINARY").is_some() {
+        b"iroh\0example\xff"
+    } else {
+        args[2].as_bytes()
+    };
     let addr: SocketAddr = args[3].parse().unwrap();
     let url = env::var("IROH_TEST_RELAY")
         .ok()

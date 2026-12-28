@@ -40,7 +40,6 @@ static void exchange(iroh::Endpoint& client, iroh::Endpoint& server, std::string
     c.close(5);
     d.wait_closed();
     assert(d.close_code() == 5);
-    std::cerr << "session " << protocol << " resumed=" << resumed << " early=" << early << '\n';
 }
 
 int main() {
@@ -62,6 +61,23 @@ int main() {
         exchange(a, server, "one", true, false);
         a.clear_sessions();
         exchange(a, server, "one", false, false);
+        std::string left("binary\0left"sv), right("binary\0right"sv);
+        server.listen({left, right, std::string(255, '\0')});
+        exchange(a, server, left, false, false);
+        exchange(a, server, right, false, false);
+        exchange(a, server, left, true, false);
+        exchange(a, server, std::string(255, '\0'), false, false);
+        server.listen({left});
+        try {
+            a.connect_0rtt(server.addr(), right, message);
+            throw std::runtime_error("binary ALPN prefix accepted");
+        } catch (const iroh::Error&) {}
+        try {
+            server.accept();
+            throw std::runtime_error("wrong ALPN resumed");
+        } catch (const iroh::Error& e) {
+            assert(std::string_view(e.what()).contains("ALPN mismatch"));
+        }
         server.listen({"one"}, b.id());
         try {
             a.connect_0rtt(server.addr(), "one", message);

@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <thread>
 #include <picoquic_internal.h>
+#include <picoquic_crypto_provider_api.h>
 
 namespace iroh::detail {
 
@@ -29,8 +30,8 @@ uint64_t now() {
 namespace {
 
 void validate_alpn(std::string_view name) {
-    if (name.empty() || name.size() > 255 || name.contains('\0'))
-        throw Error("ALPN must contain 1 to 255 non-NUL bytes");
+    if (name.empty() || name.size() > 255)
+        throw Error("ALPN must contain 1 to 255 bytes");
 }
 
 } // namespace
@@ -279,10 +280,18 @@ struct Socket {
         auto& self = *static_cast<Socket*>(arg);
         auto s = self.state(c);
         switch (kind) {
+        case picoquic_callback_request_alpn_list: {
+            auto tls = reinterpret_cast<picoquic_tls_ctx_t*>(bytes);
+            if (!tls || !tls->alpn_vec_size || s->alpn.empty()) return -1;
+            tls->alpn_vec[0] = ptls_iovec_init(s->alpn.data(), s->alpn.size());
+            tls->alpn_count = 1;
+            break;
+        }
         case picoquic_callback_ready: {
             auto tls = tls_handle(c);
             auto alpn = ptls_get_negotiated_protocol(tls);
-            if (!s->auth.authenticated(tls) || !alpn || s->alpn != alpn) {
+            if (!s->auth.authenticated(tls) || !alpn ||
+                s->alpn != std::string_view(alpn, ptls_get_negotiated_protocol_length(tls))) {
                 s->error = "incomplete Iroh authentication";
                 self.announce(s);
                 return -1;
@@ -753,7 +762,7 @@ Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
         auto until = start + (deadline - start) / int64_t(remaining--);
         if (remaining) until = std::min(until, start + detail::Millis(750));
         auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
-                                    target.addr.ptr(), picoquic_current_time(), 1, nullptr, std::string(alpn).c_str(), 1);
+                                    target.addr.ptr(), picoquic_current_time(), 1, nullptr, nullptr, 1);
         if (!c) throw Error("cannot allocate QUIC connection");
         auto s = sock.state(c);
         s->auth.expected = remote.id;

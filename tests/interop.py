@@ -221,6 +221,10 @@ if __name__ == "__main__":
         print("Testing TLS resumption and 0-RTT in both directions", flush=True)
         exchange(RUST, CPP, "127.0.0.1")
         exchange(CPP, RUST, "127.0.0.1")
+        with patch.dict(os.environ, IROH_TEST_BINARY="1"):
+            print("Testing opaque binary ALPN and resumption", flush=True)
+            exchange(RUST, CPP, "127.0.0.1")
+            exchange(CPP, RUST, "127.0.0.1")
         with patch.dict(os.environ, IROH_TEST_CLEAR="1"):
             exchange(CPP, RUST, "127.0.0.1")
     concurrent()

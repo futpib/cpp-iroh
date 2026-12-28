@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     try {
         if (argc < 4) return 2;
         bool serve = argv[1] == "serve"sv;
-        std::string_view alpn = argv[2];
+        std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         iroh::Endpoint ep({argv[3], 0});
         ep.set_timeout(std::getenv("IROH_TEST_LOSS") ? 12000 : 8000);
         bool upgrade = std::getenv("IROH_TEST_UPGRADE");
