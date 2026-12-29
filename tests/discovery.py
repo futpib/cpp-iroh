@@ -10,6 +10,8 @@ import subprocess as sp
 import tempfile
 import threading
 
+from proxy import tunnel
+
 
 class Directory(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -101,6 +103,21 @@ def main():
                     sp.run(cmd, timeout=10, check=True)
                     packet.write_bytes(http.update)
                     sp.run([rust, "resolve", packet], timeout=10, check=True)
+                with tunnel(http.server_port) as (port, requests):
+                    sp.run(cmd, env=dict(os.environ, IROH_TEST_PROXY=port), timeout=10, check=True)
+                    assert len(requests) == 2
+                    packet.write_bytes(http.update)
+                    sp.run([rust, "resolve", packet], timeout=10, check=True)
+                with tunnel(http.server_port, allow=False) as (port, requests):
+                    result = sp.run(cmd, env=dict(os.environ, IROH_TEST_PROXY=port), timeout=10,
+                                    text=True, capture_output=True)
+                    assert result.returncode == 1 and "proxy refused" in result.stderr and len(requests) == 1
+                with tunnel(http.server_port, hostname="127.0.0.1") as (port, requests):
+                    wrong = [cmd[0], cmd[1].replace("localhost", "127.0.0.1"), *cmd[2:]]
+                    result = sp.run(wrong, env=dict(os.environ, IROH_TEST_PROXY=port), timeout=10,
+                                    text=True, capture_output=True)
+                    assert result.returncode == 1 and "certificate" in result.stderr.lower(), result
+                print("Proxied signed updates, proxy refusal and destination TLS check OK")
                 http.payload = bytes([http.payload[0] ^ 1]) + http.payload[1:]
                 result = sp.run(cmd, timeout=10, capture_output=True, text=True)
                 assert result.returncode == 1 and "invalid Pkarr signature" in result.stderr, result

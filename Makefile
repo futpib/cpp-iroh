@@ -57,7 +57,7 @@ check-consumer: build/echo
 test: check check-consumer build/peer build/relays build/discovery reference
 	python3 -B tests/relays.py
 	python3 tests/interop.py
-	python3 tests/discovery.py
+	python3 -B tests/discovery.py
 
 build/cpp-iroh.pc: tools/cpp-iroh.pc.in build/.compiler
 	@{ printf 'ftlc=%s\n' "$$(cat build/.compiler)"; cat $<; } > $@
@@ -79,7 +79,7 @@ reference-checkout:
 test-checkout: check build/peer build/relays build/discovery reference-checkout
 	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py
 	IROH_REFERENCE=$(CHECKOUT) python3 tests/interop.py
-	IROH_REFERENCE=$(CHECKOUT) python3 tests/discovery.py
+	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/discovery.py
 
 test-nat: build/peer reference-checkout
 	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/nat.py

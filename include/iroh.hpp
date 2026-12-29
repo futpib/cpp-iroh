@@ -59,6 +59,7 @@ struct RelayConfig {
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint16_t quic_port = 0;
     std::string auth_token{};
+    std::optional<Address> http_proxy{};
     bool operator==(const RelayConfig&) const = default;
 };
 
@@ -384,6 +385,7 @@ struct Pkarr {
     std::string url = "https://dns.iroh.link/pkarr";
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint32_t timeout_ms = 10000;
+    std::optional<Address> http_proxy{};
     EndpointAddr resolve(EndpointId id) const;
     EndpointInfo resolve_info(EndpointId id) const;
 };
@@ -442,6 +444,7 @@ public:
     bool is_closed() const;
     // Select a specific HTTPS home relay for both accepting and dialing.
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
+    void use_relay(const RelayConfig& config);
     // Prefer UDP, choose among trusted relays, and exchange candidates with peers.
     void set_relays(const std::vector<RelayConfig>& relays);
     std::optional<RelayConfig> insert_relay(RelayConfig relay);

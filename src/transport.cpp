@@ -1457,8 +1457,13 @@ EventStream Endpoint::watch(size_t capacity) const {
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
+    use_relay(RelayConfig{url, ca_bundle});
+}
+
+void Endpoint::use_relay(const RelayConfig& config) {
+    if (config.quic_port) throw Error("QAD requires automatic relay mode");
     std::lock_guard guard(socket_->mutex);
-    socket_->configure_relays({{url, ca_bundle}}, false);
+    socket_->configure_relays({config}, false);
 }
 
 void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {

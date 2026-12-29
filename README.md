@@ -206,6 +206,12 @@ Use `ep.add_external_addr(addr)` and `ep.remove_external_addr(addr)` for increme
 
 `ep.net_report()` snapshots the active relay registrations, WebSocket ping times and authenticated QAD observations. Each relay reports its own UDP and WebSocket round-trip times in microseconds when available. The preferred relay is the lowest latency sample, using UDP when available for that relay. Dial order still follows your configuration. `global_v4` and `global_v6` are the first observed mappings for each family. `mapping_varies_by_dest_ipv4` and `mapping_varies_by_dest_ipv6` stay empty until at least two services have reported that family. Watch `EventKind::relay_status` for updates.
 
+### HTTP proxies
+
+To tunnel HTTPS through a trusted HTTP CONNECT proxy, set `relay.http_proxy = iroh::Address{"127.0.0.1", 8080}` on a `RelayConfig`. The same field is available on `Pkarr`. Each service uses only its own proxy setting. The proxy sees the destination hostname and port. TLS still verifies the destination and protects the subsequent HTTP or WebSocket exchange. A refused tunnel fails the request. There is no automatic direct fallback.
+
+The proxy must have a numeric IP address and accept unauthenticated HTTP CONNECT. Omit `quic_port` for proxied relays because QAD uses UDP. This setting does not proxy direct QUIC connections or DNS TXT lookups. Use `ep.use_relay(relay)` to keep UDP disabled for incoming and outgoing connections, or `ep.set_relays({relay})` to allow direct UDP.
+
 ## Custom transports
 
 Attach a packet transport to a normal endpoint or create an endpoint with no IP sockets.

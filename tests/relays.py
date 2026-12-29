@@ -13,6 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 from interop import RUST
+from proxy import tunnel
 
 
 @contextmanager
@@ -119,6 +120,10 @@ def main():
         a = stack.enter_context(process([RUST, "relay", ca1]))
         b = stack.enter_context(process([RUST, "relay", ca2]))
         first, second = read(a), read(b)
+        with tunnel(urlsplit(first).port) as (port, requests):
+            sp.run(["build/relays", "proxy", first, ca1, port], check=True, timeout=15)
+            assert len(requests) == 1
+        print("Relay traffic over a local HTTP CONNECT proxy OK", flush=True)
         unused = stack.enter_context(socket.socket())
         unused.bind(("127.0.0.1", 0))
         bad = f"https://127.0.0.1:{unused.getsockname()[1]}/"

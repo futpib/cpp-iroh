@@ -1,4 +1,5 @@
 #include <iroh.hpp>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 
@@ -128,6 +129,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         iroh::Pkarr directory{argv[1], argv[2], 3000};
+        if (auto port = std::getenv("IROH_TEST_PROXY"))
+            directory.http_proxy = iroh::Address{"127.0.0.1", uint16_t(std::stoi(port))};
         if (std::string_view(argv[3]) == "auto" && argc == 5) {
             automatic(directory, uint16_t(std::stoi(argv[4])));
             return 0;

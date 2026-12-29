@@ -134,6 +134,27 @@ static void partial(const std::vector<iroh::RelayConfig>& links) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 5 && std::string_view(argv[1]) == "proxy") {
+            iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
+            iroh::RelayConfig relay{argv[2], argv[3]};
+            relay.http_proxy = iroh::Address{"127.0.0.1", uint16_t(std::stoi(argv[4]))};
+            auto bad = relay;
+            bad.quic_port = 7842;
+            try { a.set_relays({bad}); return 1; }
+            catch (const iroh::Error&) {}
+            a.use_relay(relay);
+            assert(a.addr().addresses.empty());
+            b.use_relay(relay.url, relay.ca_bundle);
+            a.listen({"tunnel"});
+            auto c = b.connect(a.addr(), "tunnel"), d = a.accept();
+            c.send_datagram("inside");
+            assert(d.read_datagram() == "inside");
+            verify(d, relay.url);
+            assert(!a.metrics().udp_bytes_sent && !a.metrics().udp_bytes_received);
+            c.close();
+            d.wait_closed();
+            return 0;
+        }
         if (argc == 5) {
             partial({{argv[1], argv[2]}, {argv[3], argv[4]}});
             return 0;

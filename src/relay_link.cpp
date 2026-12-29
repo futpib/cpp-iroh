@@ -62,6 +62,11 @@ struct RelayLink::Impl {
 
     Impl(Identity& id, RelayConfig cfg, int fd, uint32_t ms)
         : identity(id), config(std::move(cfg)), notify(fd), timeout(ms) {
+        if (config.http_proxy) {
+            if (!config.http_proxy->port) throw Error("invalid proxy port");
+            NetAddr target(*config.http_proxy);
+            if (config.quic_port) throw Error("QAD cannot use an HTTP proxy");
+        }
         int pipe[2];
         if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK)) io_error("relay pipe");
         wake_read.value = pipe[0];

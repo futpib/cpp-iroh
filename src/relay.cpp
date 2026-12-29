@@ -1,5 +1,6 @@
 #include "relay.hpp"
 #include "discovery.hpp"
+#include "net.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -91,10 +92,10 @@ bool ready(int fd, short events, uint64_t until) {
     }
 }
 
-int tcp_connect(const Url& url, uint64_t until) {
+int tcp_connect(const std::string& host, const std::string& service, uint64_t until) {
     addrinfo hints{}, *result = nullptr;
     hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(url.host.c_str(), url.service.c_str(), &hints, &result))
+    if (getaddrinfo(host.c_str(), service.c_str(), &hints, &result))
         throw Error("HTTPS host lookup failed");
     std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> addresses(result, freeaddrinfo);
     for (auto p = result; p; p = p->ai_next) {
@@ -165,14 +166,46 @@ struct Https {
         return true;
     }
 
-    void connect_tls(const std::string& ca, uint64_t until) {
+    void connect_proxy(const Address& proxy, uint64_t until) {
+        if (!proxy.port) throw Error("invalid proxy port");
+        NetAddr target(proxy);
+        fd = tcp_connect(NetAddr::decode(target.ptr()).ip, std::to_string(proxy.port), until);
+        auto authority = (url.host.contains(':') ? "[" + url.host + "]" : url.host) + ":" + url.service;
+        auto request = "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n\r\n";
+        size_t off = 0;
+        while (off < request.size()) {
+            if (!ready(fd, POLLOUT, until)) throw Timeout("proxy write timeout");
+            auto n = send(fd, request.data() + off, request.size() - off, MSG_NOSIGNAL);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) throw Error("proxy write failed");
+            off += size_t(n);
+        }
+        std::string response;
+        while (!response.ends_with("\r\n\r\n")) {
+            if (!ready(fd, POLLIN, until)) throw Timeout("proxy response timeout");
+            char buf[1024];
+            auto n = recv(fd, buf, sizeof(buf), 0);
+            if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+            if (n <= 0) throw Error("proxy disconnected");
+            response.append(buf, size_t(n));
+            if (response.size() > 8192) throw Error("proxy response too large");
+        }
+        if (response.size() < 14 || !(response.starts_with("HTTP/1.1 2") || response.starts_with("HTTP/1.0 2")) ||
+            response[10] < '0' || response[10] > '9' || response[11] < '0' || response[11] > '9' ||
+            (response[12] != ' ' && response[12] != '\r'))
+            throw Error("proxy refused CONNECT");
+    }
+
+    void connect_tls(const std::string& ca, const std::optional<Address>& proxy, uint64_t until) {
         // Mbed TLS 3.6 populates its shared cipher list lazily, without a lock.
         static std::once_flag initialized;
         std::call_once(initialized, [] {
             if (psa_crypto_init() != PSA_SUCCESS) throw Error("TLS initialization failed");
             mbedtls_ssl_list_ciphersuites();
         });
-        fd = tcp_connect(url, until);
+        // Keep the original TLS hostname and certificate verification inside the tunnel.
+        if (proxy) connect_proxy(*proxy, until);
+        else fd = tcp_connect(url.host, url.service, until);
         check(mbedtls_x509_crt_parse_file(&roots, ca.c_str()));
         check(mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT,
                                           MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT));
@@ -264,7 +297,7 @@ size_t bounded_length(std::string_view text, unsigned base) {
 std::string request_pkarr(const Pkarr& service, const EndpointId& id, std::string_view body) {
     Https http(service.url, service.timeout_ms);
     auto until = now() + http.timeout;
-    http.connect_tls(service.ca_bundle, until);
+    http.connect_tls(service.ca_bundle, service.http_proxy, until);
     std::string request = body.empty() ? "GET " : "PUT ";
     request += http.url.path + id.z32() + " HTTP/1.1\r\nHost: " + http.url.authority +
                "\r\nConnection: close\r\n";
@@ -404,7 +437,7 @@ std::string relay_url(const std::string& url) { return Url(url).canonical; }
 Relay::Relay(Identity& identity, const RelayConfig& config, uint32_t timeout)
     : impl_(std::make_unique<Impl>(config.url, timeout)) {
     auto until = now() + impl_->timeout;
-    impl_->connect_tls(config.ca_bundle, until);
+    impl_->connect_tls(config.ca_bundle, config.http_proxy, until);
     impl_->upgrade(until, config.auth_token);
     impl_->authenticate(identity, until);
 }
