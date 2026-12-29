@@ -2,6 +2,7 @@
 #include "discovery.hpp"
 #include "traversal.hpp"
 #include "relay_link.hpp"
+#include "monitor.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -74,6 +75,9 @@ struct Flow {
 
 struct State {
     picoquic_cnx_t* conn = nullptr;
+    uint64_t serial = 0;
+    ConnectionStats counters;
+    bool reported_closed = false;
     Auth auth;
     Traversal traversal;
     std::optional<size_t> relay_index;
@@ -94,6 +98,22 @@ struct State {
     std::map<uint64_t, std::shared_ptr<Flow>> flows;
     std::deque<uint64_t> incoming[2];
     std::deque<std::string> datagrams;
+
+    ConnectionStats stats() const {
+        auto result = counters;
+        if (conn) {
+            result.packets_sent = conn->nb_packets_sent;
+            result.packets_received = conn->nb_packets_received;
+            result.retransmissions = conn->nb_retransmission_total;
+            result.stream_bytes_sent = conn->data_sent;
+            result.stream_bytes_received = conn->data_received;
+        }
+        return result;
+    }
+
+    Event notification(EventKind kind) const {
+        return {kind, auth.peer, !client, serial, alpn};
+    }
 
     void check() const {
         if (auth.failure) throw Error(auth.failure);
@@ -218,6 +238,9 @@ struct Socket {
     Hooks hooks;
     std::optional<DiscoveryConfig> directory;
     std::unique_ptr<Publisher> publisher;
+    EndpointMetrics metrics;
+    uint64_t next_serial = 1;
+    Observers observers;
     std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
     std::deque<std::shared_ptr<State>> pending;
     std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
@@ -279,7 +302,11 @@ struct Socket {
         closing = true;
         picoquic_enforce_client_only(engine.get(), 1);
         pending.clear();
-        for (auto& [c, s] : sessions) s->close(code, reason);
+        for (auto& [c, s] : sessions) {
+            s->close(code, reason);
+            report_closed(*s);
+        }
+        observers.close();
         changed.notify_all();
         wake();
         // Keep servicing the QUIC draining period while other callers see Closed.
@@ -338,6 +365,7 @@ struct Socket {
         auto& s = sessions[c];
         if (!s) {
             s = std::make_shared<State>();
+            s->serial = next_serial++;
             s->conn = c;
             s->client = picoquic_is_client(c);
             s->auth.identity = &identity;
@@ -383,13 +411,28 @@ struct Socket {
         pending.push_back(s);
     }
 
+    void report_closed(State& s) {
+        if (!s.ready || s.reported_closed) return;
+        s.reported_closed = true;
+        ++metrics.closed;
+        if (observers.readers.empty()) return;
+        auto event = s.notification(EventKind::closed);
+        event.code = s.code;
+        event.reason = s.reason;
+        event.stats = s.stats();
+        observers.send(event);
+    }
+
     static void deleted(picoquic_cnx_t* c, void* arg) {
         auto& self = *static_cast<Socket*>(arg);
         auto pos = self.sessions.find(c);
         if (pos == self.sessions.end()) return;
         auto s = pos->second;
         s->closed = true;
+        s->counters = s->stats();
         s->conn = nullptr;
+        if (!s->ready) ++self.metrics.handshake_failures;
+        self.report_closed(*s);
         if (s->auth.failure) self.announce(s);
         self.sessions.erase(pos);
     }
@@ -420,6 +463,9 @@ struct Socket {
             s->early_data = s->client ? c->zero_rtt_data_accepted && c->nb_zero_rtt_sent
                                       : c->nb_zero_rtt_received != 0;
             s->ready = true;
+            if (s->client) ++self.metrics.outgoing;
+            else ++self.metrics.incoming;
+            if (!self.observers.readers.empty()) self.observers.send(s->notification(EventKind::connected));
             picoquic_enable_keep_alive(c, 5000000);
             self.announce(s);
             break;
@@ -437,6 +483,7 @@ struct Socket {
                     self.announce(s);
                 }
             }
+            self.report_closed(*s);
             break;
         case picoquic_callback_stream_released:
             if (auto it = s->flows.find(id); it != s->flows.end()) {
@@ -456,7 +503,11 @@ struct Socket {
                 s->traversal.probe(id, bytes, len, static_cast<sockaddr*>(context), self.receiving);
             break;
         case picoquic_callback_datagram:
-            if (s->datagrams.size() == 128) s->datagrams.pop_front();
+            ++s->counters.datagrams_received;
+            if (s->datagrams.size() == 128) {
+                ++s->counters.datagrams_dropped;
+                s->datagrams.pop_front();
+            }
             s->datagrams.emplace_back(reinterpret_cast<char*>(bytes), len);
             break;
         default: break;
@@ -577,6 +628,68 @@ struct Socket {
         return result;
     }
 
+    std::vector<Path> paths(const State& state) {
+        auto c = state.conn;
+        std::vector<Path> paths;
+        for (int i = 0; i < c->nb_paths; ++i) {
+            auto p = c->path[i];
+            if (p->path_is_demoted || p->is_abandon_requested || !p->first_tuple->challenge_verified) continue;
+            Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
+                      p->smoothed_rtt, p->bytes_sent, p->received, {}, p->cwin, p->bytes_in_transit, p->total_bytes_lost};
+            auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
+            if (auto route = relay_peer(peer))
+                info.relay = links[state.relay_index.value_or(route->index)]->url();
+            else {
+                info.remote = NetAddr::decode(peer);
+                info.local = NetAddr::decode(reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr));
+            }
+            paths.push_back(info);
+        }
+        return paths;
+    }
+
+    std::vector<RelayStatus> relay_status() const {
+        std::vector<RelayStatus> result;
+        for (auto& link : links) result.push_back(link->status());
+        return result;
+    }
+
+    void observe(bool force = false) {
+        if (!observers.active() && !force) return;
+        observers.update(address(), relay_status());
+        for (auto& [c, s] : sessions) {
+            if (s->ready && !s->closed)
+                observers.update(s->notification(EventKind::path_opened), paths(*s));
+        }
+    }
+
+    EventStream watch(size_t capacity, uint64_t filter = 0) {
+        ensure_open();
+        auto queue = std::make_shared<Subscription>(capacity, timeout, filter);
+        observe(true);
+        if (!filter) {
+            Event event{EventKind::address_changed};
+            event.address = observers.address;
+            queue->send(event);
+            for (auto& relay : observers.relays) {
+                Event status{EventKind::relay_status};
+                status.relay = relay;
+                queue->send(status);
+            }
+        }
+        for (auto& [c, s] : sessions) {
+            if (!s->ready || s->closed || (filter && s->serial != filter)) continue;
+            queue->send(s->notification(EventKind::connected));
+            for (auto& path : observers.paths.at(s->serial)) {
+                auto event = s->notification(EventKind::path_opened);
+                event.path = path;
+                queue->send(event);
+            }
+        }
+        observers.readers.push_back(queue);
+        return EventStream(std::move(queue));
+    }
+
     void configure_discovery(std::optional<DiscoveryConfig> config) {
         std::lock_guard guard(shutdown_mutex);
         Lock lock(mutex);
@@ -606,6 +719,7 @@ struct Socket {
                 if (q && q->receive(from, local, buf, size_t(n))) { handled = true; break; }
             }
             if (handled) continue;
+            metrics.udp_bytes_received += size_t(n);
             picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
                                      picoquic_current_time());
         }
@@ -642,6 +756,7 @@ struct Socket {
                 }
                 auto from = label(peer, index);
                 if (!from) continue;
+                metrics.relay_bytes_received += n;
                 picoquic_cnx_t* c = nullptr;
                 auto t = picoquic_current_time();
                 picoquic_incoming_packet_ex(engine.get(), buf, n, from->ptr(), relay_local.ptr(), 0, 0, &c, t);
@@ -680,7 +795,7 @@ struct Socket {
                         }
                         s.relay_index = link;
                     }
-                    links[link]->send(peer->id, buf, n);
+                    if (links[link]->send(peer->id, buf, n)) metrics.relay_bytes_queued += n;
                 }
                 continue;
             }
@@ -692,6 +807,7 @@ struct Socket {
                 sent = sendto(port->fd.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
             } while (sent < 0 && errno == EINTR);
             auto err = sent < 0 ? errno : 0;
+            if (!err) metrics.udp_bytes_sent += size_t(sent);
             if (c && c->client_mode && c->cnx_state < picoquic_state_ready) {
                 auto it = sessions.find(c);
                 if (it != sessions.end()) {
@@ -781,6 +897,7 @@ struct Socket {
                     if (picoquic_is_client(c) && picoquic_get_cnx_state(c) == picoquic_state_disconnected)
                         picoquic_delete_cnx(c);
                 }
+                if (!observers.readers.empty()) observe();
                 changed.notify_all();
                 if (stopping) return;
                 fds[1].fd = monitor.fd.value;
@@ -796,11 +913,14 @@ struct Socket {
             std::lock_guard guard(mutex);
             failure = e.what();
             closing = true;
+            observers.close();
             changed.notify_all();
         }
     }
 
     void network_change() {
+        ++metrics.network_changes;
+        observers.send(Event{EventKind::network_changed});
         refresh_at = 0;
         for (auto& [c, s] : sessions)
             if (s->ready && !s->closed) s->traversal.network_change();
@@ -827,6 +947,7 @@ struct Session {
         std::lock_guard guard(socket->mutex);
         if (state->closed) return;
         state->close(code, reason);
+        socket->report_closed(*state);
         socket->wake();
         socket->changed.notify_all();
     }
@@ -912,6 +1033,43 @@ std::vector<Address> Endpoint::bound_sockets() const {
 EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
     return socket_->address();
+}
+
+EndpointMetrics Endpoint::metrics() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->metrics;
+}
+
+std::vector<RemoteInfo> Endpoint::remote_info(std::optional<EndpointId> peer) const {
+    std::lock_guard guard(socket_->mutex);
+    std::vector<RemoteInfo> result;
+    for (auto& [c, s] : socket_->sessions) {
+        if (!s->ready || s->closed || (peer && *peer != s->auth.peer)) continue;
+        result.push_back({s->serial, s->auth.peer, !s->client, s->alpn, s->stats(), socket_->paths(*s)});
+    }
+    return result;
+}
+
+std::vector<RelayStatus> Endpoint::home_relay_status() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->relay_status();
+}
+
+void Endpoint::wait_online() const {
+    detail::Lock lock(socket_->mutex);
+    auto until = socket_->deadline();
+    for (;;) {
+        socket_->ensure_open();
+        if (socket_->links.empty()) return;
+        for (auto& link : socket_->links)
+            if (link->online()) return;
+        socket_->wait(lock, until);
+    }
+}
+
+EventStream Endpoint::watch(size_t capacity) const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->watch(capacity);
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
@@ -1061,6 +1219,7 @@ Connection Endpoint::accept() {
     if ((sock.pin && s->auth.peer != *sock.pin) ||
         std::find(sock.protocols.begin(), sock.protocols.end(), s->alpn) == sock.protocols.end()) {
         s->close(1, {});
+        sock.report_closed(*s);
         sock.wake();
         throw Error("pending peer no longer matches the listener");
     }
@@ -1229,6 +1388,19 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
 }
 
 Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std::move(session)) {}
+uint64_t Connection::id() const { return session_->state->serial; }
+
+ConnectionStats Connection::stats() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->stats();
+}
+
+EventStream Connection::watch(size_t capacity) const {
+    std::lock_guard guard(session_->socket->mutex);
+    session_->state->check();
+    return session_->socket->watch(capacity, id());
+}
+
 EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
 bool Connection::incoming() const { return !session_->state->client; }
 std::string Connection::alpn() const { return session_->state->alpn; }
@@ -1246,23 +1418,7 @@ std::vector<Path> Connection::paths() const {
     auto& sock = *session_->socket;
     std::lock_guard guard(sock.mutex);
     session_->state->check();
-    auto c = session_->state->conn;
-    std::vector<Path> paths;
-    for (int i = 0; i < c->nb_paths; ++i) {
-        auto p = c->path[i];
-        if (p->path_is_demoted || p->is_abandon_requested || !p->first_tuple->challenge_verified) continue;
-        Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
-                  p->smoothed_rtt, p->bytes_sent, p->received};
-        auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
-        if (auto route = sock.relay_peer(peer))
-            info.relay = sock.links[session_->state->relay_index.value_or(route->index)]->url();
-        else {
-            info.remote = detail::NetAddr::decode(peer);
-            info.local = detail::NetAddr::decode(reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr));
-        }
-        paths.push_back(info);
-    }
-    return paths;
+    return sock.paths(*session_->state);
 }
 
 void Connection::set_path_policy(PathPolicy policy) {
@@ -1356,6 +1512,7 @@ void Connection::send_datagram(std::string_view data) {
         throw Error("datagram unsupported or too large");
     if (picoquic_queue_datagram_frame(s.conn, data.size(), reinterpret_cast<const uint8_t*>(data.data())))
         throw Error("cannot enqueue QUIC datagram");
+    ++s.counters.datagrams_queued;
     session_->socket->wake();
 }
 

@@ -19,10 +19,11 @@ struct Queue {
     std::deque<Packet> packets;
     size_t size = 0;
 
-    void push(const EndpointId& peer, const uint8_t* bytes, size_t len) {
-        if (packets.size() >= 2048 || size + len > 2097152) return;
+    bool push(const EndpointId& peer, const uint8_t* bytes, size_t len) {
+        if (packets.size() >= 2048 || size + len > 2097152) return false;
         packets.push_back({peer, std::string(reinterpret_cast<const char*>(bytes), len)});
         size += len;
+        return true;
     }
 
     Packet pop() {
@@ -50,6 +51,7 @@ struct RelayLink::Impl {
     std::condition_variable registration;
     bool attempted = false;
     bool active = false;
+    uint64_t registrations = 0;
     bool stopping = false;
     bool probe = false;
     std::string error;
@@ -133,6 +135,7 @@ struct RelayLink::Impl {
     void status(bool connected, std::string message, std::shared_ptr<Qad> q) {
         std::lock_guard guard(mutex);
         active = connected;
+        if (connected) ++registrations;
         error = std::move(message);
         qad = std::move(q);
         if (!connected) outgoing = {};
@@ -176,6 +179,11 @@ bool RelayLink::online() const {
     return impl_->active;
 }
 
+RelayStatus RelayLink::status() const {
+    std::lock_guard guard(impl_->mutex);
+    return {impl_->config.url, impl_->active, impl_->registrations, impl_->error};
+}
+
 void RelayLink::probe() {
     std::lock_guard guard(impl_->mutex);
     impl_->probe = true;
@@ -187,11 +195,11 @@ std::shared_ptr<Qad> RelayLink::discovery() const {
     return impl_->qad;
 }
 
-void RelayLink::send(const EndpointId& peer, const uint8_t* bytes, size_t len) {
+bool RelayLink::send(const EndpointId& peer, const uint8_t* bytes, size_t len) {
     std::lock_guard guard(impl_->mutex);
-    if (!impl_->active) return;
-    impl_->outgoing.push(peer, bytes, len);
+    if (!impl_->active || !impl_->outgoing.push(peer, bytes, len)) return false;
     signal_fd(impl_->wake_write.value);
+    return true;
 }
 
 bool RelayLink::receive(EndpointId& peer, uint8_t* bytes, size_t& len) {

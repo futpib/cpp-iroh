@@ -4,7 +4,7 @@ INCLUDES = -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -
            -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/quic \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23
-OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o build/async.o build/router.o
+OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o build/async.o build/router.o build/monitor.o
 
 .PHONY: all check check-consumer test reference install clean
 all: build/libiroh.a build/echo
@@ -13,7 +13,7 @@ build/.deps: tools/deps.sh tools/compile.sh tools/picoquic.patch tools/picotls.p
 	FTLC="$(FTLC)" bash tools/deps.sh
 	touch $@
 
-build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/relay_link.hpp src/discovery.hpp src/net.hpp src/traversal.hpp src/qad.hpp build/.deps
+build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/relay_link.hpp src/discovery.hpp src/net.hpp src/traversal.hpp src/qad.hpp src/monitor.hpp build/.deps
 	FTLC="$(FTLC)" bash tools/compile.sh $(FLAGS) $(INCLUDES) -include src/dependency-warnings.h $< -o $@
 
 build/libiroh.a: $(OBJECTS) build/.deps
@@ -29,7 +29,7 @@ build/%: tests/%.cpp build/libiroh.a
 build/retirement: tests/retirement.c build/libiroh.a
 	$(FTLC) -Wall -Wextra -Werror $(INCLUDES) -include src/dependency-warnings.h $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths build/async build/hooks
+check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths build/async build/hooks build/monitor
 	./build/unit
 	./build/concurrency
 	./build/sessions
@@ -39,6 +39,7 @@ check: build/unit build/concurrency build/sessions build/streams build/lifecycle
 	./build/paths
 	./build/async
 	./build/hooks
+	./build/monitor
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml

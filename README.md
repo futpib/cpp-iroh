@@ -80,6 +80,24 @@ ep.add_hooks(std::move(policy));
 
 Here `trusted` is an `iroh::EndpointId`. The optional `before_connect` callback takes the requested `EndpointAddr` and ALPN. Hooks run in registration order on the calling threads, which can run concurrently. Avoid capturing the endpoint by value in its own hooks. `clear_hooks()` removes the hooks for subsequent calls. Rejection raises `iroh::Rejected` locally. After authentication it also sends the close code and reason to the peer. Outbound connections using an after-handshake hook defer the first request until approval, including on resumption. To require a QUIC Retry on the listener, call `ep.set_require_retry(true)` before advertising.
 
+### Watching an endpoint
+
+```cpp
+auto events = ep.watch();
+for (;;) {
+    auto event = events.next();
+    if (event.kind == iroh::EventKind::closed)
+        std::cout << event.remote_id.hex() << " received "
+                  << event.stats->stream_bytes_received << " stream bytes\n";
+}
+```
+
+`ep.watch()` starts with the current address, relay statuses and active authenticated connections with their paths. It then reports changes, including network notifications, new handshakes, path selection and closure. `connection.watch()` filters by the stable, endpoint-local `connection.id()`. A successful authentication is visible even when an application hook subsequently rejects the connection. Events carry snapshots. Keeping a watcher alive does not retain the connection or endpoint.
+
+`next()` uses the endpoint timeout at subscription time. `try_next()` returns an empty optional when idle. Both throw `iroh::Closed` after the last event on shutdown. Copies share the queue. A slow subscriber loses the oldest events beyond its capacity (default 256, maximum 4096). Check `dropped()` and refresh from `ep.remote_info()`, optionally filtered by peer ID. See [the monitoring test](tests/monitor.cpp) for an example.
+
+`ep.metrics()` counts handshakes, closures, UDP bytes, relay packets by byte count and network changes. Relay sends count bytes accepted into the outgoing queue. `ep.home_relay_status()` reports the URL, registration count and latest error for each configured relay. `ep.wait_online()` waits for at least one configured relay and returns immediately in direct mode. `connection.stats()` retains packet, stream and datagram counters after closure. Datagram drops count local receive queue overflows. Inspect `connection.paths()` for the current RTT, congestion window, in-flight bytes and loss per validated path.
+
 ## Streams and shutdown
 
 `write_all` queues data with bounded buffering. Call `finish()` to send FIN, then `wait_sent()` to wait for transport acknowledgment. If the application needs to know that the recipient processed a request, wait for an application response. On a bidirectional stream, finishing or canceling one direction leaves the other direction usable.

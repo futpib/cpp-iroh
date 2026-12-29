@@ -58,6 +58,9 @@ struct Path {
     uint64_t bytes_sent;
     uint64_t bytes_received;
     Address local{};
+    uint64_t congestion_window = 0;
+    uint64_t bytes_in_flight = 0;
+    uint64_t bytes_lost = 0;
     bool is_relay() const { return !relay.empty(); }
 };
 
@@ -65,6 +68,7 @@ struct EndpointAddr {
     EndpointId id;
     std::vector<Address> addresses;
     std::vector<std::string> relays;
+    bool operator==(const EndpointAddr&) const = default;
     std::string ticket() const;
     static EndpointAddr parse(std::string_view ticket);
 };
@@ -73,7 +77,69 @@ namespace detail {
 struct Socket;
 struct Session;
 struct Flow;
+struct Subscription;
 }
+
+struct ConnectionStats {
+    uint64_t packets_sent = 0, packets_received = 0, retransmissions = 0;
+    uint64_t stream_bytes_sent = 0, stream_bytes_received = 0;
+    uint64_t datagrams_queued = 0, datagrams_received = 0, datagrams_dropped = 0;
+};
+
+struct EndpointMetrics {
+    uint64_t incoming = 0, outgoing = 0, closed = 0, handshake_failures = 0;
+    uint64_t udp_bytes_sent = 0, udp_bytes_received = 0;
+    uint64_t relay_bytes_queued = 0, relay_bytes_received = 0;
+    uint64_t network_changes = 0;
+};
+
+struct RemoteInfo {
+    uint64_t connection_id;
+    EndpointId remote_id;
+    bool incoming;
+    std::string alpn;
+    ConnectionStats stats;
+    std::vector<Path> paths;
+};
+
+struct RelayStatus {
+    std::string url;
+    bool online;
+    uint64_t registrations;
+    std::string last_error;
+    bool operator==(const RelayStatus&) const = default;
+};
+
+enum class EventKind {
+    connected, closed, path_opened, path_changed, path_closed,
+    address_changed, relay_status, network_changed
+};
+
+struct Event {
+    EventKind kind;
+    EndpointId remote_id{};
+    bool incoming = false;
+    uint64_t connection_id = 0;
+    std::string alpn{};
+    uint64_t code = 0;
+    std::string reason{};
+    std::optional<Path> path{};
+    std::optional<ConnectionStats> stats{};
+    std::optional<RelayStatus> relay{};
+    std::optional<EndpointAddr> address{};
+};
+
+class EventStream {
+public:
+    Event next();
+    std::optional<Event> try_next();
+    uint64_t dropped() const;
+
+private:
+    friend struct detail::Socket;
+    explicit EventStream(std::shared_ptr<detail::Subscription> queue);
+    std::shared_ptr<detail::Subscription> queue_;
+};
 
 enum class PathPolicy { prefer_direct, lowest_rtt, round_robin };
 
@@ -118,6 +184,9 @@ private:
 
 class Connection {
 public:
+    uint64_t id() const;
+    ConnectionStats stats() const;
+    EventStream watch(size_t capacity = 256) const;
     EndpointId remote_id() const;
     bool incoming() const;
     std::string alpn() const;
@@ -208,6 +277,11 @@ public:
     Address bind_addr(Address address);
     std::vector<Address> bound_sockets() const;
     EndpointAddr addr() const;
+    EndpointMetrics metrics() const;
+    std::vector<RemoteInfo> remote_info(std::optional<EndpointId> peer = std::nullopt) const;
+    std::vector<RelayStatus> home_relay_status() const;
+    void wait_online() const;
+    EventStream watch(size_t capacity = 256) const;
     void set_timeout(uint32_t milliseconds);
     void close(uint64_t code = 0, std::string_view reason = {});
     bool is_closed() const;

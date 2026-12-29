@@ -11,11 +11,11 @@ static void stage(const char* name) {
 }
 
 static void wait_for(iroh::Endpoint& ep, std::vector<std::string> expected) {
-    for (int i = 0; i < 1000; ++i) {
-        if (ep.addr().relays == expected) return;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    auto events = ep.watch();
+    for (;;) {
+        auto event = events.next();
+        if (event.address && event.address->relays == expected) return;
     }
-    throw iroh::Error("relay registration did not change");
 }
 
 static void verify(iroh::Connection& c, const std::string& url) {
@@ -98,6 +98,10 @@ int main(int argc, char** argv) {
         y.listen({"direct/1"});
         auto udp = x.connect(y.addr(), "direct/1");
         auto receiver = y.accept();
+        auto events = x.watch();
+        x.wait_online();
+        auto status = x.home_relay_status().at(0);
+        assert(status.url == first && status.online && status.registrations == 1);
         for (int i = 0; i < 300 && udp.paths().size() < 2; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         auto paths = udp.paths();
@@ -106,6 +110,12 @@ int main(int argc, char** argv) {
         stage("registered");
         wait_for(x, {});
         wait_for(y, {});
+        for (;;) {
+            auto event = events.next();
+            if (!event.relay || event.relay->online) continue;
+            assert(!event.relay->last_error.empty() && event.relay->url == first);
+            break;
+        }
         udp.send_datagram("still direct");
         assert(receiver.read_datagram() == "still direct");
         wait_for(a, {second});
@@ -119,6 +129,9 @@ int main(int argc, char** argv) {
         stage("failed-over");
         wait_for(a, {first, second});
         wait_for(b, {first, second});
+        x.wait_online();
+        assert(x.home_relay_status().at(0).registrations >= 2);
+        assert(a.metrics().relay_bytes_received && a.metrics().relay_bytes_queued);
         stage("reconnected");
         wait_for(a, {first});
         wait_for(b, {first});

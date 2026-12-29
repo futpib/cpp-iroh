@@ -12,9 +12,10 @@ public:
     std::string wait_registration();
     const std::string& url() const;
     bool online() const;
+    RelayStatus status() const;
     void probe();
     std::shared_ptr<Qad> discovery() const;
-    void send(const EndpointId& peer, const uint8_t* bytes, size_t len);
+    bool send(const EndpointId& peer, const uint8_t* bytes, size_t len);
     bool receive(EndpointId& peer, uint8_t* bytes, size_t& len);
 
 private:
