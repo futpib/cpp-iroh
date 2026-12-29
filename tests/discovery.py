@@ -35,6 +35,8 @@ class Directory(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         body = self.server.payload
+        if getattr(self.server, "automatic", False):
+            self.server.lookups += 1
         self.send_response(200)
         if self.server.chunked:
             self.send_header("Transfer-Encoding", "chunked")
@@ -104,13 +106,20 @@ def main():
                 assert result.returncode == 1 and "invalid Pkarr signature" in result.stderr, result
                 print("Rust and C++ verified each other's signed addresses, rejected altered data")
                 http.automatic = True
-                http.attempts, http.updates = 0, []
-                ticket = sp.check_output([*cmd[:-1], "auto"], text=True, timeout=12).strip()
+                http.attempts, http.updates, http.lookups = 0, [], 0
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+                    silent.bind(("127.0.0.1", 0))
+                    auto = [*cmd[:-1], "auto", str(silent.getsockname()[1])]
+                    ticket = sp.check_output(auto, text=True, timeout=12).strip()
+                    silent.settimeout(1)
+                    assert silent.recv(2048)
+                # Four metadata/address checks, one bare ID and two stale tickets.
+                assert http.lookups == 7, http.lookups
                 assert len(http.updates) >= 3
                 assert http.updates[0][72:] == http.updates[1][72:] != http.updates[-1][72:]
                 packet.write_bytes(http.updates[-1])
                 sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
-                print("ID-only dial, retry, republish, address change and Rust verification OK")
+                print("ID-only and stale ticket dials, retry, metadata change and Rust verification OK")
             finally:
                 http.shutdown()
                 thread.join()

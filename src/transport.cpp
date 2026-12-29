@@ -1572,129 +1572,144 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         lock.lock();
         sock.ensure_open();
     }
-    std::optional<EndpointAddr> found;
-    if (requested.addresses.empty() && requested.relays.empty() && requested.custom.empty() && sock.directory) {
+    auto deadline = sock.deadline();
+    auto directory = sock.directory;
+    auto attempt = [&](const EndpointAddr& remote, bool refresh) -> std::shared_ptr<detail::Session> {
+        struct Target {
+            detail::NetAddr addr;
+            std::optional<size_t> relay;
+            detail::UdpPort* port = nullptr;
+            const CustomAddr* custom = nullptr;
+        };
+        std::vector<Target> targets;
+        if (sock.links.empty() || sock.automatic) {
+            for (auto& a : remote.addresses) {
+                if (!a.port) continue;
+                detail::NetAddr target(a);
+                if (detail::synthetic(target.ptr())) continue;
+                for (auto& port : sock.sockets.ports)
+                    if (port->local.storage.ss_family == target.storage.ss_family)
+                        targets.push_back({target, std::nullopt, port.get()});
+            }
+        }
+        for (auto& a : remote.custom) {
+            auto it = sock.transports.find(a.id);
+            if (it != sock.transports.end() && it->second->local != a && a.data.size() <= 65535)
+                targets.push_back({{}, std::nullopt, nullptr, &a});
+        }
+        std::vector<size_t> choices;
+        for (size_t i = 0; i < sock.links.size(); ++i) {
+            bool match = !sock.automatic;
+            for (auto& url : remote.relays) {
+                try { if (detail::relay_url(url) == sock.links[i]->url()) match = true; }
+                catch (const Error&) {}
+            }
+            if (match) choices.push_back(i);
+        }
+        for (auto i : choices)
+            if (sock.links[i]->online()) targets.push_back({{}, i});
+        if (targets.empty() && !choices.empty()) targets.push_back({{}, choices.front()});
+        if (targets.empty() && !refresh) throw Error("no compatible direct address or trusted relay or custom transport");
+        auto remaining = targets.size() + size_t(refresh);
+        for (auto& target : targets) {
+            if (target.relay) {
+                auto route = sock.label(remote.id, *target.relay);
+                if (!route) throw Error("too many active relay peers");
+                target.addr = *route;
+            } else if (target.custom) {
+                auto route = sock.label(*target.custom);
+                if (!route) throw Error("cannot route to custom transport peer");
+                target.addr = *route;
+            }
+            auto start = detail::Clock::now();
+            if (start >= deadline) throw Timeout("dial timed out");
+            auto until = start + (deadline - start) / int64_t(remaining--);
+            if (remaining) until = std::min(until, start + detail::Millis(750));
+            auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
+                                        target.addr.ptr(), picoquic_current_time(), 1, nullptr, nullptr, 1);
+            if (!c) throw Error("cannot allocate QUIC connection");
+            auto s = sock.state(c);
+            s->auth.expected = remote.id;
+            s->relay_index = target.relay;
+            s->relay_choices = choices;
+            for (auto& option : targets) {
+                if (option.custom && option.custom != target.custom)
+                    s->custom_choices.push_back(*option.custom);
+                if (s->custom_choices.size() >= 4) break;
+            }
+            s->offers = offers;
+            s->traversal.policy = options.path_policy;
+            if (options.transport_config) {
+                s->limits = *options.transport_config;
+                auto tp = sock.parameters(s->limits);
+                picoquic_set_transport_parameters(c, &tp);
+                if (c->congestion_alg != controller) picoquic_set_congestion_algorithm(c, controller);
+            }
+            auto local = target.relay ? sock.relay_local.ptr() :
+                         target.custom ? sock.custom_local.ptr() : target.port->local.ptr();
+            picoquic_set_local_addr(c, local);
+            std::shared_ptr<detail::Session> session;
+            try {
+                queued = false;
+                bool early = allow_early && request && request->size() <= s->limits.stream_window;
+                // A resumption ticket is bound to a single ALPN.
+                if (offers.size() == 1) s->auth.resume(c, offers.front(), early);
+                if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
+                if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
+                    request->size() <= c->remote_parameters.initial_max_stream_data_bidi_remote &&
+                    request->size() <= c->maxdata_remote) {
+                    auto data = reinterpret_cast<const uint8_t*>(request->data());
+                    if (picoquic_add_to_stream_with_ctx(c, 0, data, request->size(), 1, s.get())) throw Error("early data queue failed");
+                    auto flow = std::make_shared<detail::Flow>();
+                    flow->finished = true;
+                    s->flows[0] = std::move(flow);
+                    queued = true;
+                }
+                sock.wake();
+                while (!s->ready && !s->route_error) {
+                    s->check();
+                    sock.wait(lock, until);
+                }
+                s->check();
+                if (s->route_error) {
+                    picoquic_delete_cnx(c);
+                    if (remaining) continue;
+                    throw Error(std::string("unreachable Iroh destination: ") + strerror(s->route_error));
+                }
+                session = std::make_shared<detail::Session>(socket_, s);
+            } catch (const Timeout&) {
+                if (s->conn) picoquic_delete_cnx(s->conn);
+                if (!remaining) throw;
+                continue;
+            } catch (...) {
+                if (s->conn && !s->closed) picoquic_close(s->conn, 1);
+                sock.wake();
+                throw;
+            }
+            return session;
+        }
+        return {};
+    };
+
+    // Try a usable ticket locally first. Only missing routes, timeouts and
+    // unreachable addresses can fall through to lookup. TLS errors propagate.
+    std::shared_ptr<detail::Session> result;
+    if (!directory || !requested.addresses.empty() || !requested.relays.empty() || !requested.custom.empty())
+        result = attempt(requested, directory && directory->refresh_on_failure);
+    if (!result && directory) {
+        auto left = std::chrono::duration_cast<detail::Millis>(deadline - detail::Clock::now()).count();
+        if (left <= 0) throw Timeout("dial timed out");
+        auto& timeout = directory->dns ? directory->dns->timeout_ms : directory->pkarr->timeout_ms;
+        timeout = std::min(timeout, uint32_t(left));
         lock.unlock();
-        found = resolve(requested.id);
+        auto addr = directory->dns ? directory->dns->resolve(requested.id) : directory->pkarr->resolve(requested.id);
         lock.lock();
         sock.ensure_open();
+        result = attempt(addr, false);
     }
-    const auto& remote = found ? *found : requested;
-    struct Target {
-        detail::NetAddr addr;
-        std::optional<size_t> relay;
-        detail::UdpPort* port = nullptr;
-        const CustomAddr* custom = nullptr;
-    };
-    std::vector<Target> targets;
-    if (sock.links.empty() || sock.automatic) {
-        for (auto& a : remote.addresses) {
-            if (!a.port) continue;
-            detail::NetAddr target(a);
-            if (detail::synthetic(target.ptr())) continue;
-            for (auto& port : sock.sockets.ports)
-                if (port->local.storage.ss_family == target.storage.ss_family)
-                    targets.push_back({target, std::nullopt, port.get()});
-        }
-    }
-    for (auto& a : remote.custom) {
-        auto it = sock.transports.find(a.id);
-        if (it != sock.transports.end() && it->second->local != a && a.data.size() <= 65535)
-            targets.push_back({{}, std::nullopt, nullptr, &a});
-    }
-    std::vector<size_t> choices;
-    for (size_t i = 0; i < sock.links.size(); ++i) {
-        bool match = !sock.automatic;
-        for (auto& url : remote.relays) {
-            try { if (detail::relay_url(url) == sock.links[i]->url()) match = true; }
-            catch (const Error&) {}
-        }
-        if (match) choices.push_back(i);
-    }
-    for (auto i : choices)
-        if (sock.links[i]->online()) targets.push_back({{}, i});
-    if (targets.empty() && !choices.empty()) targets.push_back({{}, choices.front()});
-    if (targets.empty()) throw Error("no compatible direct address or trusted relay or custom transport");
-    auto deadline = sock.deadline();
-    auto remaining = targets.size();
-    for (auto& target : targets) {
-        if (target.relay) {
-            auto route = sock.label(remote.id, *target.relay);
-            if (!route) throw Error("too many active relay peers");
-            target.addr = *route;
-        } else if (target.custom) {
-            auto route = sock.label(*target.custom);
-            if (!route) throw Error("cannot route to custom transport peer");
-            target.addr = *route;
-        }
-        auto start = detail::Clock::now();
-        auto until = start + (deadline - start) / int64_t(remaining--);
-        if (remaining) until = std::min(until, start + detail::Millis(750));
-        auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
-                                    target.addr.ptr(), picoquic_current_time(), 1, nullptr, nullptr, 1);
-        if (!c) throw Error("cannot allocate QUIC connection");
-        auto s = sock.state(c);
-        s->auth.expected = remote.id;
-        s->relay_index = target.relay;
-        s->relay_choices = choices;
-        for (auto& option : targets) {
-            if (option.custom && option.custom != target.custom)
-                s->custom_choices.push_back(*option.custom);
-            if (s->custom_choices.size() >= 4) break;
-        }
-        s->offers = offers;
-        s->traversal.policy = options.path_policy;
-        if (options.transport_config) {
-            s->limits = *options.transport_config;
-            auto tp = sock.parameters(s->limits);
-            picoquic_set_transport_parameters(c, &tp);
-            if (c->congestion_alg != controller) picoquic_set_congestion_algorithm(c, controller);
-        }
-        auto local = target.relay ? sock.relay_local.ptr() :
-                     target.custom ? sock.custom_local.ptr() : target.port->local.ptr();
-        picoquic_set_local_addr(c, local);
-        std::shared_ptr<detail::Session> session;
-        try {
-            queued = false;
-            bool early = allow_early && request && request->size() <= s->limits.stream_window;
-            // A resumption ticket is bound to a single ALPN.
-            if (offers.size() == 1) s->auth.resume(c, offers.front(), early);
-            if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
-            if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
-                request->size() <= c->remote_parameters.initial_max_stream_data_bidi_remote &&
-                request->size() <= c->maxdata_remote) {
-                auto data = reinterpret_cast<const uint8_t*>(request->data());
-                if (picoquic_add_to_stream_with_ctx(c, 0, data, request->size(), 1, s.get())) throw Error("early data queue failed");
-                auto flow = std::make_shared<detail::Flow>();
-                flow->finished = true;
-                s->flows[0] = std::move(flow);
-                queued = true;
-            }
-            sock.wake();
-            while (!s->ready && !s->route_error) {
-                s->check();
-                sock.wait(lock, until);
-            }
-            s->check();
-            if (s->route_error) {
-                picoquic_delete_cnx(c);
-                if (remaining) continue;
-                throw Error(std::string("unreachable Iroh destination: ") + strerror(s->route_error));
-            }
-            session = std::make_shared<detail::Session>(socket_, s);
-        } catch (const Timeout&) {
-            if (s->conn) picoquic_delete_cnx(s->conn);
-            if (!remaining) throw;
-            continue;
-        } catch (...) {
-            if (s->conn && !s->closed) picoquic_close(s->conn, 1);
-            sock.wake();
-            throw;
-        }
-        lock.unlock();
-        return authorize(Connection(std::move(session)), hooks);
-    }
-    throw Timeout("dial timed out");
+    if (!result) throw Timeout("dial timed out");
+    lock.unlock();
+    return authorize(Connection(std::move(result)), hooks);
 }
 
 Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std::move(session)) {}

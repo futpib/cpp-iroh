@@ -31,7 +31,36 @@ static void dns(uint16_t port, std::string_view mode) {
     peer.wait_closed();
 }
 
-static void automatic(iroh::Pkarr directory) {
+static void refresh(iroh::Pkarr directory, uint16_t silent, iroh::Endpoint& server) {
+    iroh::Endpoint client({"127.0.0.1", 0});
+    client.set_discovery({directory});
+    client.set_timeout(2500);
+    auto connect = [&](iroh::EndpointAddr addr) {
+        auto c = client.connect(addr, "auto");
+        auto p = server.accept();
+        if (p.remote_id() != client.id() || c.remote_id() != server.id()) throw iroh::Error("bad refreshed ID");
+        c.close();
+        p.wait_closed();
+    };
+    connect(server.addr());
+    connect({server.id(), {{"127.0.0.1", silent}}, {}});
+    iroh::EndpointAddr unsupported{server.id(), {{"::1", silent}}, {}};
+    connect(unsupported);
+    auto reject = [&](iroh::EndpointAddr addr) {
+        try { client.connect(addr, "auto"); }
+        catch (const iroh::Error&) { return; }
+        throw iroh::Error("unexpected discovery fallback");
+    };
+    iroh::Endpoint other({"127.0.0.1", 0});
+    other.listen({"auto"});
+    reject({server.id(), {other.local_addr()}, {}});
+    iroh::DiscoveryConfig config{directory};
+    config.refresh_on_failure = false;
+    client.set_discovery(config);
+    reject(unsupported);
+}
+
+static void automatic(iroh::Pkarr directory, uint16_t silent) {
     iroh::Endpoint server({"127.0.0.1", 0}, iroh::Seed{});
     iroh::Endpoint client({"127.0.0.1", 0});
     server.listen({"auto"});
@@ -60,6 +89,7 @@ static void automatic(iroh::Pkarr directory) {
     wait(2);
     if (server.publish_status().failures != 1) throw iroh::Error("expected one failed update");
     if (client.resolve_info(server.id()).user_data != data) throw iroh::Error("missing metadata");
+    refresh(directory, silent, server);
     auto c = client.connect(server.id(), "auto");
     auto peer = server.accept();
     if (peer.remote_id() != client.id() || c.remote_id() != server.id()) throw iroh::Error("wrong peer");
@@ -91,15 +121,15 @@ static void automatic(iroh::Pkarr directory) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 4) return 2;
+    if (argc != 4 && argc != 5) return 2;
     try {
         if (std::string_view(argv[1]) == "dns") {
             dns(uint16_t(std::stoi(argv[2])), argv[3]);
             return 0;
         }
         iroh::Pkarr directory{argv[1], argv[2], 3000};
-        if (std::string_view(argv[3]) == "auto") {
-            automatic(directory);
+        if (std::string_view(argv[3]) == "auto" && argc == 5) {
+            automatic(directory, uint16_t(std::stoi(argv[4])));
             return 0;
         }
         auto expected = iroh::EndpointAddr::parse(argv[3]);

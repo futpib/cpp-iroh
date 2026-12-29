@@ -154,7 +154,7 @@ auto connection = ep.connect(peer, "my-protocol/1");
 
 `resolve` makes an HTTPS request to `https://dns.iroh.link/pkarr` by default and verifies the signed DNS packet against the requested endpoint ID. Set `directory.url` and `directory.ca_bundle` for a private service. Returned addresses can be stale. Validate the destinations against your application's network policy before dialing.
 
-Alternatively, enable lookup on the endpoint and dial a bare ID or a ticket with no addresses.
+Alternatively, enable lookup on the endpoint and dial a bare ID or a ticket. A working ticket connects without a directory request. If its routes are incompatible, unreachable or silent, the dialer looks up the same ID once within the remaining dial timeout. Authentication errors stop the dial. Set `config.refresh_on_failure = false` to limit automatic lookups to bare IDs and empty tickets.
 
 ```cpp
 ep.set_discovery({directory});

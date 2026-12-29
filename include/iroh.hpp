@@ -349,6 +349,7 @@ struct DiscoveryConfig {
     PublishMode publish = PublishMode::disabled;
     uint32_t republish_ms = 300000;
     uint32_t ttl = 30;
+    bool refresh_on_failure = true;
     std::optional<DnsLookup> dns{};
 };
 
