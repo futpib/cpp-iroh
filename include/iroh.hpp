@@ -157,7 +157,18 @@ struct RelayStatus {
     bool online;
     uint64_t registrations;
     std::string last_error;
+    std::optional<Address> observed{};
+    std::optional<uint64_t> udp_rtt_us{};
+    std::optional<uint64_t> relay_rtt_us{};
     bool operator==(const RelayStatus&) const = default;
+};
+
+struct NetReport {
+    std::vector<RelayStatus> relays;
+    std::optional<Address> global_v4, global_v6;
+    std::optional<std::string> preferred_relay;
+    std::optional<bool> mapping_varies_by_dest_ipv4, mapping_varies_by_dest_ipv6;
+    bool has_udp() const { return global_v4 || global_v6; }
 };
 
 enum class EventKind {
@@ -377,6 +388,7 @@ public:
     EndpointMetrics metrics() const;
     std::vector<RemoteInfo> remote_info(std::optional<EndpointId> peer = std::nullopt) const;
     std::vector<RelayStatus> home_relay_status() const;
+    NetReport net_report() const;
     void wait_online() const;
     EventStream watch(size_t capacity = 256) const;
     void set_timeout(uint32_t milliseconds);
@@ -392,6 +404,8 @@ public:
     bool network_monitoring() const;
     void network_change();
     void set_external_addresses(const std::vector<Address>& addresses);
+    bool add_external_addr(const Address& address);
+    bool remove_external_addr(const Address& address);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
     void publish_info(const Pkarr& service, const EndpointInfo& advertised, uint32_t ttl = 60) const;

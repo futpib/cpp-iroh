@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 import os
+from pathlib import Path
 import select
 import socket
 import subprocess as sp
@@ -98,6 +99,19 @@ def partial():
         print("Silent one-peer outage, ping timeout and EndpointGone failover OK", flush=True)
 
 
+def ipv6():
+    with ExitStack() as stack:
+        folder = stack.enter_context(tempfile.TemporaryDirectory())
+        args, ports = [], []
+        for i in range(2):
+            ca = f"{folder}/{i}.der"
+            relay = stack.enter_context(process([RUST, "relay", ca], IROH_TEST_RELAY_BIND="::1"))
+            args.extend([read(relay), ca])
+            ports.append(Path(ca + ".port").read_text())
+        sp.run(["build/relays", *args, "ipv6", *ports], timeout=15, check=True)
+        print("IPv6 WebSocket and QAD network report OK", flush=True)
+
+
 def main():
     with ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory())
@@ -108,7 +122,8 @@ def main():
         unused = stack.enter_context(socket.socket())
         unused.bind(("127.0.0.1", 0))
         bad = f"https://127.0.0.1:{unused.getsockname()[1]}/"
-        app = stack.enter_context(process(["build/relays", first, ca1, second, ca2, bad]))
+        ports = [Path(cert + ".port").read_text() for cert in (ca1, ca2)]
+        app = stack.enter_context(process(["build/relays", first, ca1, second, ca2, bad, *ports]))
         assert read(app) == "registered"
         advance(a)
         assert read(a) == "down"
@@ -138,4 +153,5 @@ if __name__ == "__main__":
         churn()
     else:
         main()
+        ipv6()
         partial()

@@ -181,6 +181,10 @@ Automatic mode negotiates Iroh's QUIC NAT traversal extension. Authenticated pee
 
 To discover a mapped UDP address, pass the relay's QUIC address discovery port in the third field of `RelayConfig`. For example, `ep.set_relays({{"https://relay.example.org/", "/etc/ssl/certs/ca-certificates.crt", 7842}})` runs Iroh QAD over the endpoint socket and verifies the relay name and certificate. `ep.observed_addr()` returns the latest mapping, if available. The endpoint refreshes it periodically and includes it in `ep.addr()` and NAT traversal. On Linux the endpoint subscribes to changes in addresses, routes and links. It refreshes mappings, pings relays and retries direct paths after a change. `ep.network_monitoring()` reports whether this subscription is active. Use `ep.network_change()` to trigger the same checks manually, for example when the NAT changes without a local network event. If the mapping changes and a validated relay is online, active connections retire the old direct path and negotiate a new one. Omit the port to disable discovery. The relay's TCP and UDP addresses must use the same IP and the endpoint socket must match its address family.
 
+Use `ep.add_external_addr(addr)` and `ep.remove_external_addr(addr)` for incremental changes. They return whether the configured list changed. Removing an address never unbinds a socket or suppresses an observation from a relay.
+
+`ep.net_report()` snapshots the active relay registrations, WebSocket ping times and authenticated QAD observations. Each relay reports its own UDP and WebSocket round-trip times in microseconds when available. The preferred relay is the lowest latency sample, using UDP when available for that relay. Dial order still follows your configuration. `global_v4` and `global_v6` are the first observed mappings for each family. `mapping_varies_by_dest_ipv4` and `mapping_varies_by_dest_ipv6` stay empty until at least two services have reported that family. Watch `EventKind::relay_status` for updates.
+
 ## Custom transports
 
 Attach a packet transport to a normal endpoint or create an endpoint with no IP sockets.

@@ -354,6 +354,10 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     auto observed = ep.observed_addr();
                     if (!observed) throw iroh::Error("no observed address");
+                    auto report = ep.net_report();
+                    check(report.has_udp() && report.global_v4 == observed && !report.global_v6);
+                    check(report.preferred_relay == url && report.relays.front().udp_rtt_us.value_or(0) > 0);
+                    check(!report.mapping_varies_by_dest_ipv4.has_value());
                     std::cerr << "QAD observed " << observed->ip << ":" << observed->port << '\n';
                     if (auto wan = std::getenv("IROH_TEST_WAN")) check(observed->ip == wan);
                     if (ep.local_addr().ip == "127.0.0.1") check(*observed == ep.local_addr());

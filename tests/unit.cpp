@@ -57,6 +57,15 @@ int main() {
     assert(wildcard.bound_sockets().size() == 2 && wildcard.addr().addresses.empty());
     wildcard.set_external_addresses({{"203.0.113.1", 8888}, {"2001:db8::1", 9999}});
     assert(wildcard.addr().addresses.size() == 2);
+    assert(!wildcard.net_report().has_udp());
+    assert(wildcard.add_external_addr({"2001:db8::2", 5678}));
+    assert(!wildcard.add_external_addr({"2001:db8::2", 5678}));
+    assert(wildcard.remove_external_addr({"2001:db8:0::2", 5678}));
+    assert(!wildcard.remove_external_addr({"2001:db8::2", 5678}));
+    assert(!ep.remove_external_addr(ep.local_addr()));
+    rejects([&] { wildcard.add_external_addr({"::", 1}); });
+    rejects([&] { wildcard.set_external_addresses({{"0.0.0.0", 1}}); });
+    assert(wildcard.addr().addresses.size() == 2);
     iroh::Endpoint dialer({"::1", 0});
     dialer.bind_addr({"127.0.0.1", 0});
     ep.listen({"test"});

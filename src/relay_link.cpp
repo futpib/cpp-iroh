@@ -52,6 +52,7 @@ struct RelayLink::Impl {
     bool attempted = false;
     bool active = false;
     uint64_t registrations = 0;
+    std::optional<uint64_t> latency;
     bool stopping = false;
     bool probe = false;
     std::string error;
@@ -80,7 +81,8 @@ struct RelayLink::Impl {
 
     void drive(Relay& relay) {
         constexpr uint64_t ms = 1000000;
-        auto next_ping = now() + 15000 * ms;
+        uint64_t next_ping = 0;
+        uint64_t ping_at = 0;
         uint64_t expires = 0;
         for (;;) {
             char tokens[256];
@@ -119,8 +121,15 @@ struct RelayLink::Impl {
             auto t = now();
             if (relay.awaiting_pong()) {
                 if (t >= expires) throw Timeout("relay ping timed out");
-            } else if (t >= next_ping) {
+            } else if (ping_at) {
+                std::lock_guard guard(mutex);
+                latency = (t - ping_at + 999) / 1000;
+                ping_at = 0;
+                signal_fd(notify);
+            }
+            if (!relay.awaiting_pong() && t >= next_ping) {
                 relay.ping();
+                ping_at = t;
                 next_ping = t + 15000 * ms;
                 expires = t + 5000 * ms;
             }
@@ -135,6 +144,7 @@ struct RelayLink::Impl {
     void status(bool connected, std::string message, std::shared_ptr<Qad> q) {
         std::lock_guard guard(mutex);
         active = connected;
+        latency.reset();
         if (connected) ++registrations;
         error = std::move(message);
         qad = std::move(q);
@@ -182,7 +192,13 @@ bool RelayLink::online() const {
 
 RelayStatus RelayLink::status() const {
     std::lock_guard guard(impl_->mutex);
-    return {impl_->config.url, impl_->active, impl_->registrations, impl_->error};
+    RelayStatus report{impl_->config.url, impl_->active, impl_->registrations, impl_->error};
+    report.relay_rtt_us = impl_->latency;
+    if (auto& qad = impl_->qad) {
+        report.observed = qad->observed();
+        report.udp_rtt_us = qad->rtt_us();
+    }
+    return report;
 }
 
 void RelayLink::probe() {

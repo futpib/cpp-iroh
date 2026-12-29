@@ -50,6 +50,7 @@ struct Qad::Impl {
     uint64_t expires = 0;
     uint64_t retry = 0;
     uint64_t started = 0;
+    uint64_t latency = 0;
     bool ready = false;
     picoquic_cnx_t* conn = nullptr;
     std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
@@ -142,6 +143,7 @@ struct Qad::Impl {
         if (!conn) return retry;
         if (ready && report) {
             result = report;
+            latency = conn->path[0]->smoothed_rtt;
             report.reset();
             expires = now + 60 * second;
             retry = now + 20 * second;
@@ -174,6 +176,10 @@ void Qad::refresh() {
 
 int Qad::family() const { return impl_->server.storage.ss_family; }
 std::optional<Address> Qad::observed() const { return impl_->result; }
+std::optional<uint64_t> Qad::rtt_us() const {
+    if (!impl_->result || !impl_->latency) return std::nullopt;
+    return impl_->latency;
+}
 uint64_t Qad::drive(uint64_t now, int fd, NetAddr& local) { return impl_->drive(now, fd, local); }
 
 bool Qad::receive(NetAddr& from, NetAddr& local, uint8_t* packet, size_t size) {

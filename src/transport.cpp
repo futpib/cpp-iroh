@@ -382,6 +382,15 @@ struct Socket {
         return bound;
     }
 
+    Address external_address(const Address& addr) {
+        NetAddr a(addr);
+        if (!addr.port || !sockets.find(a.storage.ss_family) || synthetic(a.ptr()))
+            throw Error("invalid external address");
+        auto canonical = NetAddr::decode(a.ptr());
+        if (canonical.ip == "0.0.0.0" || canonical.ip == "::") throw Error("invalid external address");
+        return canonical;
+    }
+
     ~Socket() {
         if (!worker.joinable()) return;
         {
@@ -1317,6 +1326,27 @@ std::vector<RelayStatus> Endpoint::home_relay_status() const {
     return socket_->relay_status();
 }
 
+NetReport Endpoint::net_report() const {
+    NetReport report;
+    report.relays = home_relay_status();
+    uint64_t best = UINT64_MAX;
+    for (auto& relay : report.relays) {
+        if (!relay.online) continue;
+        auto latency = relay.udp_rtt_us ? relay.udp_rtt_us : relay.relay_rtt_us;
+        if (latency && *latency < best) {
+            best = *latency;
+            report.preferred_relay = relay.url;
+        }
+        if (!relay.observed) continue;
+        bool v6 = relay.observed->ip.contains(':');
+        auto& addr = v6 ? report.global_v6 : report.global_v4;
+        auto& varies = v6 ? report.mapping_varies_by_dest_ipv6 : report.mapping_varies_by_dest_ipv4;
+        if (addr) varies = varies.value_or(false) || *addr != *relay.observed;
+        else addr = relay.observed;
+    }
+    return report;
+}
+
 void Endpoint::wait_online() const {
     detail::Lock lock(socket_->mutex);
     auto until = socket_->deadline();
@@ -1406,16 +1436,35 @@ void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
     for (auto& port : socket_->sockets.ports)
         if (!port->wildcard()) candidates.push_back(port->bound);
     for (auto& addr : addresses) {
-        detail::NetAddr a(addr);
-        if (!addr.port || !socket_->sockets.find(a.storage.ss_family) || detail::synthetic(a.ptr()))
-            throw Error("invalid external address");
-        auto canonical = detail::NetAddr::decode(a.ptr());
+        auto canonical = socket_->external_address(addr);
         if (std::find(candidates.begin(), candidates.end(), canonical) == candidates.end())
             candidates.push_back(canonical);
     }
     if (candidates.size() > detail::Traversal::limit) throw Error("too many external addresses");
     socket_->candidates = std::move(candidates);
     socket_->wake();
+}
+
+bool Endpoint::add_external_addr(const Address& address) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    auto addr = socket_->external_address(address);
+    auto& candidates = socket_->candidates;
+    if (std::find(candidates.begin(), candidates.end(), addr) != candidates.end()) return false;
+    if (candidates.size() >= detail::Traversal::limit) throw Error("too many external addresses");
+    candidates.push_back(std::move(addr));
+    socket_->wake();
+    return true;
+}
+
+bool Endpoint::remove_external_addr(const Address& address) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    auto addr = socket_->external_address(address);
+    for (auto& port : socket_->sockets.ports) if (port->bound == addr) return false;
+    if (!std::erase(socket_->candidates, addr)) return false;
+    socket_->wake();
+    return true;
 }
 
 void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl) const {

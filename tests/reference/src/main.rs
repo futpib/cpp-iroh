@@ -10,7 +10,7 @@ async fn relay(cert_path: &str) {
         CertConfig, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig,
     };
     let host = env::var("IROH_TEST_RELAY_BIND").unwrap_or_else(|_| "127.0.0.1".into());
-    let bind_ip: std::net::Ipv4Addr = host.parse().unwrap();
+    let bind_ip: std::net::IpAddr = host.parse().unwrap();
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), host.clone(), "::1".into()])
             .unwrap();
@@ -26,15 +26,19 @@ async fn relay(cert_path: &str) {
     std::fs::write(cert_path, der.as_ref()).unwrap();
     let mut port = 0;
     loop {
-        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let socket = if bind_ip.is_ipv6() {
+            tokio::net::TcpSocket::new_v6().unwrap()
+        } else {
+            tokio::net::TcpSocket::new_v4().unwrap()
+        };
         socket.set_reuseaddr(true).unwrap();
         socket.bind((bind_ip, port).into()).unwrap();
         let listener = socket.listen(128).unwrap().into_std().unwrap();
         port = listener.local_addr().unwrap().port();
-        let name = if bind_ip.is_loopback() {
-            "localhost"
-        } else {
-            &host
+        let name = match bind_ip {
+            std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+            _ if bind_ip.is_loopback() => "localhost".into(),
+            _ => host.clone(),
         };
         let url = format!("https://{name}:{port}/");
         let mut relay = RelayConfig::new((bind_ip, 0));

@@ -69,6 +69,31 @@ static void dynamic(const iroh::RelayConfig& first, const iroh::RelayConfig& sec
     assert(pinned.addr().addresses.empty() && pinned.addr().relays.empty());
 }
 
+static void report(const iroh::RelayConfig& first, const iroh::RelayConfig& second, bool v6) {
+    iroh::Endpoint ep({v6 ? "::1" : "127.0.0.1", 0});
+    ep.set_relays({first, second});
+    auto events = ep.watch();
+    for (;;) {
+        auto result = ep.net_report();
+        assert(result.relays.size() == 2);
+        auto& a = result.relays[0];
+        auto& b = result.relays[1];
+        if (a.udp_rtt_us && b.udp_rtt_us && a.relay_rtt_us && b.relay_rtt_us) {
+            assert((v6 ? result.global_v6 : result.global_v4) == ep.local_addr());
+            assert(!(v6 ? result.global_v4 : result.global_v6));
+            assert((v6 ? result.mapping_varies_by_dest_ipv6 : result.mapping_varies_by_dest_ipv4) == false);
+            assert(!(v6 ? result.mapping_varies_by_dest_ipv4 : result.mapping_varies_by_dest_ipv6));
+            assert(result.preferred_relay == (*a.udp_rtt_us <= *b.udp_rtt_us ? a.url : b.url));
+            break;
+        }
+        events.next();
+    }
+    assert(ep.remove_relay(first.url) == first);
+    assert(!ep.net_report().mapping_varies_by_dest_ipv4.has_value());
+    assert(!ep.net_report().mapping_varies_by_dest_ipv6.has_value());
+    assert(ep.net_report().preferred_relay == second.url);
+}
+
 static void partial(const std::vector<iroh::RelayConfig>& links) {
     auto first = links[0].url, second = links[1].url;
     iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
@@ -111,8 +136,11 @@ int main(int argc, char** argv) {
             partial({{argv[1], argv[2]}, {argv[3], argv[4]}});
             return 0;
         }
-        if (argc != 6) return 2;
+        if (argc != 8) return 2;
         std::string first = argv[1], second = argv[3];
+        bool v6 = std::string_view(argv[5]) == "ipv6";
+        report({first, argv[2], uint16_t(std::stoi(argv[6]))}, {second, argv[4], uint16_t(std::stoi(argv[7]))}, v6);
+        if (v6) return 0;
         std::vector<iroh::RelayConfig> options{{argv[5], argv[2]}, {first, argv[2]}, {second, argv[4]}};
         dynamic(options[1], options[2]);
         iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});

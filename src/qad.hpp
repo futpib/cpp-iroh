@@ -17,6 +17,7 @@ public:
     bool receive(NetAddr& from, NetAddr& local, uint8_t* packet, size_t size);
     uint64_t drive(uint64_t now, int fd, NetAddr& local);
     std::optional<Address> observed() const;
+    std::optional<uint64_t> rtt_us() const;
 
 private:
     struct Impl;
