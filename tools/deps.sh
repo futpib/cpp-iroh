@@ -14,7 +14,7 @@ fetch() {
     fi
     git -C "$name" diff --quiet HEAD -- || { echo "Modified dependency $name" >&2; exit 1; }
 }
-fetch picoquic private-octopus/picoquic 88da9a44ac6ca7137d7ba88ee6e0b8604f3eed26
+fetch picoquic private-octopus/picoquic 10be0f5b8187136f868c94a980be18c9f7461806
 fetch picotls h2o/picotls 599baf2fed416f9d2acad15eb99b5489c96492ce
 fetch mlkem pq-code-package/mlkem-native 4d69d6b0358e678e3a694ea1bb8404a41770f68e # picotls submodule
 fetch sodium jedisct1/libsodium b31e16007ab367999aa20228e6e47bb069dd0693 # 1.0.23
