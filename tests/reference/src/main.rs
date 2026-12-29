@@ -2,6 +2,7 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{env, net::SocketAddr, time::Duration};
 
+mod bench;
 mod custom;
 
 async fn relay(cert_path: &str) {
@@ -255,6 +256,9 @@ async fn main() {
             .init();
     }
     let args: Vec<_> = env::args().collect();
+    if args[1] == "bench" {
+        return bench::run(&args).await;
+    }
     if matches!(args[1].as_str(), "publish" | "resolve") {
         return discovery(&args[1], &args[2]);
     }
