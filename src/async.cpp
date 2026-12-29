@@ -69,6 +69,17 @@ std::future<Connection> Endpoint::connect_async(EndpointAddr remote, std::string
         });
 }
 
+std::future<Connection> Endpoint::connect_with_opts_async(EndpointAddr remote, std::string alpn, ConnectOptions options) {
+    return std::async(std::launch::async,
+        [ep = *this, peer = std::move(remote), name = std::move(alpn), opts = std::move(options)]() mutable {
+            return ep.connect_with_opts(peer, name, opts);
+        });
+}
+
+std::future<Connection> Endpoint::connect_with_opts_async(EndpointId remote, std::string alpn, ConnectOptions options) {
+    return connect_with_opts_async(EndpointAddr{remote, {}, {}}, std::move(alpn), std::move(options));
+}
+
 std::future<Connection> Endpoint::connect_async(EndpointId remote, std::string alpn) {
     return connect_async(EndpointAddr{remote, {}, {}}, std::move(alpn));
 }

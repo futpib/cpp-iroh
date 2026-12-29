@@ -404,9 +404,13 @@ int main(int argc, char** argv) {
             for (auto& t : handlers) t.join();
             return 0;
         }
-        auto c = serve
-            ? ep.accept()
-            : ep.connect(iroh::EndpointAddr::parse(argv[4]), alpn);
+        auto c = [&] {
+            if (serve) return ep.accept();
+            auto peer = iroh::EndpointAddr::parse(argv[4]);
+            if (std::getenv("IROH_TEST_ALPN_FALLBACK"))
+                return ep.connect_with_opts(peer, "unsupported", {{std::string(alpn)}});
+            return ep.connect(peer, alpn);
+        }();
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));

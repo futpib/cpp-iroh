@@ -97,7 +97,51 @@ static void credit(iroh::CongestionControl control) {
     d.wait_closed();
 }
 
+static void options() {
+    iroh::Endpoint client({"127.0.0.1", 0}), server({"127.0.0.1", 0});
+    std::string binary("old\0app", 7);
+    server.listen({binary, "new"});
+    auto limits = client.transport_config();
+    limits.datagrams = limits.multipath = false;
+    limits.stream_window = 8192;
+    limits.receive_window = 32768;
+    limits.congestion_control = iroh::CongestionControl::cubic;
+    iroh::ConnectOptions config{{"new", binary, binary}, limits};
+    std::vector<std::string> seen;
+    client.add_hooks({[&](const auto&, std::string_view name) -> std::optional<iroh::Rejection> {
+        seen.emplace_back(name);
+        if (name == "blocked") return iroh::Rejection{77, "blocked"};
+        return std::nullopt;
+    }});
+    rejects([&] { client.connect_with_opts(server.addr(), "new", {{""}}); });
+    try {
+        client.connect_with_opts(server.addr(), "new", {{"blocked"}});
+        throw std::runtime_error("hook did not check alternative protocols");
+    } catch (const iroh::Rejected& e) { assert(e.code == 77); }
+    seen.clear();
+    auto c = client.connect_with_opts_async(server.addr(), "new", config).get();
+    auto d = server.accept();
+    assert(seen.size() == 2 && seen[0] == "new" && seen[1] == binary);
+    assert(c.alpn() == binary && d.alpn() == binary);
+    assert(!c.multipath() && !d.multipath() && !d.max_datagram_size());
+    auto normal = client.connect(server.addr(), "new"), other = server.accept();
+    assert(normal.alpn() == "new" && normal.multipath() && other.max_datagram_size());
+    assert(client.transport_config() == iroh::TransportConfig{});
+    auto tx = d.open_uni();
+    std::string payload(256 * 1024, 'c');
+    auto sent = tx.write_all_async(payload);
+    auto received = c.accept_uni().read_to_end_async(payload.size());
+    sent.get();
+    tx.finish();
+    assert(received.get() == payload);
+    c.close();
+    d.wait_closed();
+    normal.close();
+    other.wait_closed();
+}
+
 int main() {
+    options();
     datagrams();
     credit(iroh::CongestionControl::new_reno);
     credit(iroh::CongestionControl::cubic);

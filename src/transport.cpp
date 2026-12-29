@@ -90,6 +90,7 @@ struct State {
     uint64_t custom_at = 0;
     uint64_t backup_at = 0;
     std::string alpn;
+    std::vector<std::string> offers;
     bool client = false;
     bool sent_packet = false;
     int route_error = 0;
@@ -323,9 +324,7 @@ struct Socket {
         worker = std::thread([this] { run(); });
     }
 
-    void configure_transport(const TransportConfig& config) {
-        ensure_open();
-        if (!sessions.empty()) throw Error("endpoint already in use");
+    static const picoquic_congestion_algorithm_t* controller(const TransportConfig& config) {
         if (config.stream_window < 4096 || config.receive_window < config.stream_window ||
             config.send_window < config.stream_window || config.receive_window > (1ULL << 40) ||
             config.send_window > (1ULL << 40))
@@ -334,17 +333,16 @@ struct Socket {
             throw Error("invalid datagram limits");
         if (config.idle_timeout_ms && config.keep_alive_ms >= config.idle_timeout_ms)
             throw Error("keepalive must precede the idle timeout");
-        auto q = engine.get();
         switch (config.congestion_control) {
-        case CongestionControl::new_reno: picoquic_set_default_congestion_algorithm(q, picoquic_newreno_algorithm); break;
-        case CongestionControl::cubic: picoquic_set_default_congestion_algorithm(q, picoquic_cubic_algorithm); break;
-        case CongestionControl::bbr: picoquic_set_default_congestion_algorithm(q, picoquic_bbr_algorithm); break;
+        case CongestionControl::new_reno: return picoquic_newreno_algorithm;
+        case CongestionControl::cubic: return picoquic_cubic_algorithm;
+        case CongestionControl::bbr: return picoquic_bbr_algorithm;
         default: throw Error("unknown congestion controller");
         }
-        limits = config;
-        picoquic_set_default_multipath_option(q, limits.multipath);
-        picoquic_set_max_data_control(q, limits.receive_window);
-        auto tp = *picoquic_get_default_tp(q);
+    }
+
+    picoquic_tp_t parameters(const TransportConfig& limits) const {
+        auto tp = *picoquic_get_default_tp(engine.get());
         tp.initial_max_streams_bidi = limits.max_bi_streams;
         tp.initial_max_streams_uni = limits.max_uni_streams;
         tp.initial_max_stream_data_bidi_local = tp.initial_max_stream_data_bidi_remote = limits.stream_window;
@@ -354,6 +352,18 @@ struct Socket {
         tp.max_datagram_frame_size = limits.datagrams ? 1200 : 0;
         tp.initial_max_path_id = limits.multipath ? 4 : 0;
         tp.n0_max_addresses = automatic && limits.multipath ? Traversal::limit : 0;
+        return tp;
+    }
+
+    void configure_transport(const TransportConfig& config) {
+        ensure_open();
+        if (!sessions.empty()) throw Error("endpoint already in use");
+        auto q = engine.get();
+        picoquic_set_default_congestion_algorithm(q, controller(config));
+        limits = config;
+        picoquic_set_default_multipath_option(q, limits.multipath);
+        picoquic_set_max_data_control(q, limits.receive_window);
+        auto tp = parameters(limits);
         picoquic_set_default_tp(q, &tp);
         tickets.clear();
     }
@@ -533,14 +543,20 @@ struct Socket {
         switch (kind) {
         case picoquic_callback_request_alpn_list: {
             auto tls = reinterpret_cast<picoquic_tls_ctx_t*>(bytes);
-            if (!tls || !tls->alpn_vec_size || s->alpn.empty()) return -1;
-            tls->alpn_vec[0] = ptls_iovec_init(s->alpn.data(), s->alpn.size());
-            tls->alpn_count = 1;
+            if (!tls || s->offers.empty() || s->offers.size() > tls->alpn_vec_size) return -1;
+            tls->alpn_count = 0;
+            for (auto& name : s->offers)
+                tls->alpn_vec[tls->alpn_count++] = ptls_iovec_init(name.data(), name.size());
             break;
         }
         case picoquic_callback_ready: {
             auto tls = tls_handle(c);
             auto alpn = ptls_get_negotiated_protocol(tls);
+            if (s->client && alpn) {
+                std::string_view name(alpn, ptls_get_negotiated_protocol_length(tls));
+                if (std::find(s->offers.begin(), s->offers.end(), name) != s->offers.end())
+                    s->alpn = std::string(name);
+            }
             if (!s->auth.authenticated(tls) || !alpn ||
                 s->alpn != std::string_view(alpn, ptls_get_negotiated_protocol_length(tls))) {
                 s->error = "incomplete Iroh authentication";
@@ -1480,8 +1496,16 @@ Connection Endpoint::connect(EndpointId remote, std::string_view alpn) {
 }
 
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
+    return connect_with_opts(remote, alpn, {});
+}
+
+Connection Endpoint::connect_with_opts(EndpointId remote, std::string_view alpn, const ConnectOptions& options) {
+    return connect_with_opts(EndpointAddr{remote, {}, {}}, alpn, options);
+}
+
+Connection Endpoint::connect_with_opts(const EndpointAddr& remote, std::string_view alpn, const ConnectOptions& options) {
     bool queued = false;
-    return dial(remote, alpn, std::nullopt, queued);
+    return dial(remote, alpn, std::nullopt, queued, options);
 }
 
 std::pair<Connection, Stream> Endpoint::connect_0rtt(const EndpointAddr& remote, std::string_view alpn,
@@ -1499,8 +1523,15 @@ std::pair<Connection, Stream> Endpoint::connect_0rtt(const EndpointAddr& remote,
 }
 
 Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
-                          std::optional<std::string_view> request, bool& queued) {
+                          std::optional<std::string_view> request, bool& queued, const ConnectOptions& options) {
     detail::validate_alpn(alpn);
+    std::vector<std::string> offers{std::string(alpn)};
+    for (auto& name : options.additional_alpns) {
+        detail::validate_alpn(name);
+        if (std::find(offers.begin(), offers.end(), name) == offers.end()) offers.push_back(name);
+        if (offers.size() > PICOQUIC_ALPN_NUMBER_MAX) throw Error("too many ALPNs");
+    }
+    auto controller = options.transport_config ? detail::Socket::controller(*options.transport_config) : nullptr;
     if (requested.id == id()) throw Error("cannot connect to self");
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
@@ -1513,9 +1544,11 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         for (auto& hook : hooks) {
             if (hook->after_handshake) allow_early = false;
             if (hook->before_connect) {
-                if (auto rejection = hook->before_connect(requested, alpn)) {
-                    detail::validate_close(rejection->code, rejection->reason);
-                    throw Rejected(*rejection);
+                for (auto& name : offers) {
+                    if (auto rejection = hook->before_connect(requested, name)) {
+                        detail::validate_close(rejection->code, rejection->reason);
+                        throw Rejected(*rejection);
+                    }
                 }
             }
         }
@@ -1592,7 +1625,14 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
                 s->custom_choices.push_back(*option.custom);
             if (s->custom_choices.size() >= 4) break;
         }
-        s->alpn = std::string(alpn);
+        s->offers = offers;
+        s->traversal.policy = options.path_policy;
+        if (options.transport_config) {
+            s->limits = *options.transport_config;
+            auto tp = sock.parameters(s->limits);
+            picoquic_set_transport_parameters(c, &tp);
+            if (c->congestion_alg != controller) picoquic_set_congestion_algorithm(c, controller);
+        }
         auto local = target.relay ? sock.relay_local.ptr() :
                      target.custom ? sock.custom_local.ptr() : target.port->local.ptr();
         picoquic_set_local_addr(c, local);
@@ -1600,7 +1640,8 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         try {
             queued = false;
             bool early = allow_early && request && request->size() <= s->limits.stream_window;
-            s->auth.resume(c, s->alpn, early);
+            // A resumption ticket is bound to a single ALPN.
+            if (offers.size() == 1) s->auth.resume(c, offers.front(), early);
             if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
             if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
                 request->size() <= c->remote_parameters.initial_max_stream_data_bidi_remote &&

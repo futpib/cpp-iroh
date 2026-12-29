@@ -208,6 +208,12 @@ enum class CipherSuite : uint16_t {
     aes128_gcm_sha256 = 0x1301, aes256_gcm_sha384 = 0x1302, chacha20_poly1305_sha256 = 0x1303
 };
 
+struct ConnectOptions {
+    std::vector<std::string> additional_alpns{};
+    std::optional<TransportConfig> transport_config{};
+    PathPolicy path_policy = PathPolicy::prefer_direct;
+};
+
 struct StreamAffinity {
     enum class Mode { any, sticky, block };
     Mode mode = Mode::any;
@@ -391,6 +397,8 @@ public:
     void set_accept_0rtt(bool enabled);
     void clear_sessions();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
+    Connection connect_with_opts(const EndpointAddr& remote, std::string_view alpn, const ConnectOptions& options);
+    Connection connect_with_opts(EndpointId remote, std::string_view alpn, const ConnectOptions& options);
     // Sends a single replay-safe request on the first bidirectional stream.
     std::pair<Connection, Stream> connect_0rtt(const EndpointAddr& remote, std::string_view alpn,
                                               std::string_view replay_safe_request);
@@ -399,6 +407,8 @@ public:
     std::future<Connection> accept_async();
     std::future<Connection> connect_async(EndpointAddr remote, std::string alpn);
     std::future<Connection> connect_async(EndpointId remote, std::string alpn);
+    std::future<Connection> connect_with_opts_async(EndpointAddr remote, std::string alpn, ConnectOptions options);
+    std::future<Connection> connect_with_opts_async(EndpointId remote, std::string alpn, ConnectOptions options);
     std::future<std::pair<Connection, Stream>> connect_0rtt_async(EndpointAddr remote, std::string alpn,
                                                                   std::string replay_safe_request);
     std::future<void> close_async(uint64_t code = 0, std::string reason = {});
@@ -406,7 +416,7 @@ public:
 private:
     explicit Endpoint(std::shared_ptr<detail::Socket> socket);
     Connection dial(const EndpointAddr& remote, std::string_view alpn,
-                    std::optional<std::string_view> request, bool& queued);
+                    std::optional<std::string_view> request, bool& queued, const ConnectOptions& options = {});
     std::shared_ptr<detail::Socket> socket_;
 };
 

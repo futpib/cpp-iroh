@@ -43,6 +43,19 @@ auto second = ep.accept();
 
 Dispatch each connection to an application thread or handle them sequentially. `connection.alpn()` identifies the negotiated protocol. The single-protocol convenience overload `accept(alpn, expected_id)` configures the listener before waiting. Use a consistent listener configuration while accepting concurrently. Each call times out independently. See [the concurrency test](tests/concurrency.cpp) for a runnable example.
 
+### Offering several protocol versions
+
+```cpp
+iroh::ConnectOptions opts;
+opts.additional_alpns = {"example/2", "example/1"};
+opts.transport_config = ep.transport_config();
+opts.transport_config->keep_alive_ms = 8000;
+auto c = ep.connect_with_opts(peer, "example/3", opts);
+auto protocol = c.alpn();
+```
+
+The listener chooses the first common ALPN in its own preference order. A client may offer up to 32 distinct protocols. Its pre-connect hooks check every offer before dialing. A connection offering multiple ALPNs uses a full handshake because session tickets are bound to one protocol. `opts.transport_config` and `opts.path_policy` apply to that connection only. Both `connect_with_opts` and `connect_with_opts_async` accept an address or a bare ID.
+
 ### Futures and protocol routing
 
 Blocking calls have asynchronous counterparts. For example, `auto f = ep.connect_async(addr, "example/1")` starts connecting immediately. `auto c = f.get()` returns the authenticated connection or rethrows its exception. The future owns its inputs and a copy of the handle. Keep the future until completion. Each outstanding asynchronous call uses a `std::async` thread, and destroying the last future can wait for that thread. Closing the endpoint interrupts pending transport waits.

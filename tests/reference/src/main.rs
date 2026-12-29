@@ -433,10 +433,18 @@ async fn main() {
         } else {
             let remote: EndpointTicket = args[4].parse().unwrap();
             assert_eq!(remote.to_string(), args[4]);
-            let c = ep
-                .connect(remote.endpoint_addr().clone(), alpn)
-                .await
-                .unwrap();
+            let addr = remote.endpoint_addr().clone();
+            let c = if env::var_os("IROH_TEST_ALPN_FALLBACK").is_some() {
+                let opts = iroh::endpoint::ConnectOptions::new()
+                    .with_additional_alpns(vec![alpn.to_vec()]);
+                ep.connect_with_opts(addr, b"unsupported", opts)
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap()
+            } else {
+                ep.connect(addr, alpn).await.unwrap()
+            };
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
