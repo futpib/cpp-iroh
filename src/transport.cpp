@@ -214,6 +214,7 @@ struct Socket {
     Identity identity;
     Tickets tickets;
     Bindings sockets;
+    bool batching = true;
     NetworkMonitor monitor;
     uint64_t refresh_at = 0;
     UdpPort* receiving = nullptr;
@@ -288,6 +289,7 @@ struct Socket {
 
     Address add_bind(const Address& addr) {
         auto port = std::make_unique<UdpPort>(addr);
+        if (!batching) port->batching(false);
         if (!port->wildcard() && std::find(candidates.begin(), candidates.end(), port->bound) == candidates.end()) {
             if (candidates.size() >= Traversal::limit) throw Error("too many local addresses");
             candidates.push_back(port->bound);
@@ -764,19 +766,25 @@ struct Socket {
         auto& local = port.local;
         for (unsigned i = 0; i < 64; ++i) {
             NetAddr from;
-            auto n = recvfrom(port.fd.value, buf, 65536, 0, from.ptr(), &from.len);
+            size_t segment;
+            auto n = port.receive(from, buf, 65536, segment);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
-            if (n < 0) io_error("recvfrom");
+            if (n < 0) io_error("recvmsg");
             if (!n || synthetic(from.ptr()) || (!links.empty() && !automatic)) continue;
-            bool handled = false;
-            for (auto& link : links) {
-                auto q = link->discovery();
-                if (q && q->receive(from, local, buf, size_t(n))) { handled = true; break; }
+            auto t = picoquic_current_time();
+            if (size_t(n) > segment) ++metrics.udp_batches_received;
+            i += (size_t(n) - 1) / segment;
+            for (size_t off = 0; off < size_t(n); off += segment) {
+                auto count = std::min(size_t(n) - off, segment);
+                bool handled = false;
+                for (auto& link : links) {
+                    auto q = link->discovery();
+                    if (q && q->receive(from, local, buf + off, count)) { handled = true; break; }
+                }
+                if (handled) continue;
+                metrics.udp_bytes_received += count;
+                picoquic_incoming_packet(engine.get(), buf + off, count, from.ptr(), local.ptr(), 0, 0, t);
             }
-            if (handled) continue;
-            metrics.udp_bytes_received += size_t(n);
-            picoquic_incoming_packet(engine.get(), buf, size_t(n), from.ptr(), local.ptr(), 0, 0,
-                                     picoquic_current_time());
         }
     }
 
@@ -842,18 +850,24 @@ struct Socket {
 
     void flush() {
         for (unsigned i = 0; i < 64; ++i) {
-            uint8_t buf[PICOQUIC_MAX_PACKET_SIZE];
+            uint8_t buf[32768];
             NetAddr from, to;
             picoquic_cnx_t* c = nullptr;
             int index = 0;
-            size_t n = 0;
-            int rc = picoquic_prepare_next_packet(engine.get(), picoquic_current_time(), buf, sizeof(buf),
-                                                   &n, &to.storage, &from.storage, &index, nullptr, &c);
+            size_t n = 0, segment = 0;
+            auto capacity = batching ? sizeof(buf) : PICOQUIC_MAX_PACKET_SIZE;
+            int rc = picoquic_prepare_next_packet_ex(engine.get(), picoquic_current_time(), buf, capacity,
+                &n, &to.storage, &from.storage, &index, nullptr, &c, batching ? &segment : nullptr);
             if (rc || !n) return;
+            if (!segment) segment = n;
+            i += (n - 1) / segment;
             if (synthetic(to.ptr())) {
                 if (auto peer = custom_peer(to.ptr())) {
-                    if (peer->port->send(peer->address, {reinterpret_cast<const char*>(buf), n}))
-                        metrics.custom_bytes_queued += n;
+                    for (size_t off = 0; off < n; off += segment) {
+                        auto count = std::min(segment, n - off);
+                        if (peer->port->send(peer->address, {reinterpret_cast<const char*>(buf + off), count}))
+                            metrics.custom_bytes_queued += count;
+                    }
                     continue;
                 }
                 if (auto peer = relay_peer(to.ptr())) {
@@ -868,19 +882,16 @@ struct Socket {
                         }
                         s.relay_index = link;
                     }
-                    if (links[link]->send(peer->id, buf, n)) metrics.relay_bytes_queued += n;
+                    for (size_t off = 0; off < n; off += segment) {
+                        auto count = std::min(segment, n - off);
+                        if (links[link]->send(peer->id, buf + off, count)) metrics.relay_bytes_queued += count;
+                    }
                 }
                 continue;
             }
-            auto len = to.storage.ss_family == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6);
             auto port = sockets.find(to.storage.ss_family, from.ptr());
             if (!port) continue;
-            ssize_t sent;
-            do {
-                sent = sendto(port->fd.value, buf, n, MSG_DONTWAIT, to.ptr(), len);
-            } while (sent < 0 && errno == EINTR);
-            auto err = sent < 0 ? errno : 0;
-            if (!err) metrics.udp_bytes_sent += size_t(sent);
+            auto err = port->send(to, buf, n, segment, metrics);
             if (c && c->client_mode && c->cnx_state < picoquic_state_ready) {
                 auto it = sessions.find(c);
                 if (it != sessions.end()) {
@@ -1145,6 +1156,13 @@ std::vector<Address> Endpoint::bound_sockets() const {
     std::vector<Address> all;
     for (auto& port : socket_->sockets.ports) all.push_back(port->bound);
     return all;
+}
+
+void Endpoint::set_udp_batching(bool enabled) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    socket_->batching = enabled;
+    for (auto& port : socket_->sockets.ports) port->batching(enabled);
 }
 
 EndpointAddr Endpoint::addr() const {

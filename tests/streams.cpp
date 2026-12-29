@@ -1,5 +1,6 @@
 #include <iroh.hpp>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <thread>
 
@@ -11,7 +12,37 @@ template<class F> void invalid(F f) {
     throw std::runtime_error("expected stream operation to fail");
 }
 
+static void check_batching() {
+    iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
+    b.listen({"batch"});
+    auto c = a.connect(b.addr(), "batch"), d = b.accept();
+    std::string message(1 << 20, 'a');
+    for (size_t i = 0; i < message.size(); ++i) message[i] = char(i);
+    for (int mode = 0; mode < 4; ++mode) {
+        a.set_udp_batching(mode & 1);
+        b.set_udp_batching(mode & 2);
+        auto out = a.metrics().udp_batches_sent, in = b.metrics().udp_batches_received;
+        auto tx = c.open_uni();
+        auto writer = tx.write_all_async(message);
+        auto rx = d.accept_uni();
+        auto reader = rx.read_to_end_async(message.size());
+        writer.get();
+        tx.finish();
+        assert(reader.get() == message);
+        tx.wait_sent();
+        if (!(mode & 1)) assert(a.metrics().udp_batches_sent == out);
+        if (!(mode & 2)) assert(b.metrics().udp_batches_received == in);
+        if (mode == 3 && std::getenv("IROH_TEST_REQUIRE_BATCHING")) {
+            assert(a.metrics().udp_batches_sent > out);
+            assert(b.metrics().udp_batches_received > in);
+        }
+    }
+    c.close();
+    d.wait_closed();
+}
+
 int main() {
+    check_batching();
     iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
     b.listen({"app"});
     auto c = a.connect(b.addr(), "app"), d = b.accept();

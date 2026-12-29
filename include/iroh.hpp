@@ -129,6 +129,7 @@ struct ConnectionStats {
 struct EndpointMetrics {
     uint64_t incoming = 0, outgoing = 0, closed = 0, handshake_failures = 0;
     uint64_t udp_bytes_sent = 0, udp_bytes_received = 0;
+    uint64_t udp_batches_sent = 0, udp_batches_received = 0;
     uint64_t relay_bytes_queued = 0, relay_bytes_received = 0;
     uint64_t custom_bytes_queued = 0, custom_bytes_received = 0;
     uint64_t network_changes = 0;
@@ -325,6 +326,7 @@ public:
     Address local_addr() const;
     Address bind_addr(Address address);
     std::vector<Address> bound_sockets() const;
+    void set_udp_batching(bool enabled);
     EndpointAddr addr() const;
     EndpointMetrics metrics() const;
     std::vector<RemoteInfo> remote_info(std::optional<EndpointId> peer = std::nullopt) const;
