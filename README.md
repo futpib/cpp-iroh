@@ -52,7 +52,9 @@ auto id = ep.id().hex();
 auto connection = ep.accept();
 ```
 
-Binding starts registration with the four n0 relays from Iroh 1.7.0 and enables QUIC address discovery. It binds IPv4 and IPv6 wildcard sockets and discovers local addresses. All configured binds must succeed. For IPv4 only, set `cfg.bind_addresses = {{"0.0.0.0", 0}}`. Tickets and authenticated peers can see IP addresses. The public signed directory receives the endpoint ID, relay URLs and any user data you choose to set. `wait_online()` waits for a relay registration. Check `ep.publish_status().published` separately before sharing just an ID.
+Binding starts registration with the four n0 relays from Iroh 1.7.0 and enables QUIC address discovery. It binds IPv4 and IPv6 wildcard sockets and discovers local addresses. All configured binds must succeed. For IPv4 only, set `cfg.bind_addresses = {{"0.0.0.0", 0}}`. Tickets and authenticated peers can see IP addresses. The public signed directory receives the endpoint ID, relay URLs and any user data you choose to set.
+
+`wait_online()` waits for a relay registration. Check `ep.publish_status().published` separately before sharing just an ID. You can start a dial immediately after binding. If a ticket's direct address fails while registration is pending, the dial waits for a matching trusted relay within the original timeout.
 
 For a client, omit `cfg.alpns`, set `cfg.discovery->publish = iroh::PublishMode::disabled` before binding and use `ep.connect(iroh::EndpointId::parse(id), "example/1")`. The preset uses signed HTTPS lookup. DNS TXT lookup is an explicit choice. To use private services, replace **both** `cfg.relays` and `cfg.discovery->pkarr` before binding. Constructing the configuration makes no network requests.
 

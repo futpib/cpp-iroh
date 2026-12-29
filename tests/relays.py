@@ -113,6 +113,22 @@ def ipv6():
         print("IPv6 WebSocket and QAD network report OK", flush=True)
 
 
+def startup(url, ca):
+    # Hold relay registration until a stale direct route is already in use.
+    ready = threading.Event()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as silent:
+        silent.bind(("127.0.0.1", 0))
+        silent.settimeout(5)
+        with tunnel(urlsplit(url).port, ready=ready) as (port, requests):
+            cmd = ["build/relays", "startup", url, ca, port, str(silent.getsockname()[1])]
+            with process(cmd) as dialer:
+                assert silent.recv(2048)
+                ready.set()
+                assert dialer.wait(timeout=6) == 0
+                assert len(requests) == 1
+    print("Immediate dial recovered over a relay that came online during a UDP attempt", flush=True)
+
+
 def main():
     with ExitStack() as stack:
         folder = stack.enter_context(tempfile.TemporaryDirectory())
@@ -120,6 +136,7 @@ def main():
         a = stack.enter_context(process([RUST, "relay", ca1]))
         b = stack.enter_context(process([RUST, "relay", ca2]))
         first, second = read(a), read(b)
+        startup(first, ca1)
         with tunnel(urlsplit(first).port) as (port, requests):
             sp.run(["build/relays", "proxy", first, ca1, port], check=True, timeout=15)
             assert len(requests) == 1

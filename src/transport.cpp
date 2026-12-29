@@ -1872,6 +1872,7 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
             try { choices.push_back(detail::relay_url(url)); }
             catch (const Error&) {}
         }
+        auto direct_targets = targets.size();
         std::optional<std::string> offline;
         for (auto& link : sock.links) {
             if (sock.relay_only) choices.push_back(link->url());
@@ -1879,11 +1880,30 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
             if (link->online()) targets.push_back({{}, link->url()});
             else if (!offline) offline = link->url();
         }
-        if (targets.empty() && offline) targets.push_back({{}, offline});
+        // Registration can finish while a direct address is being tried.
+        bool pending = offline && targets.size() == direct_targets;
+        if (pending) targets.push_back({{}, offline});
         if (targets.empty() && !refresh) throw Error("no compatible direct address or trusted relay or custom transport");
         auto remaining = targets.size() + size_t(refresh);
         for (auto& target : targets) {
+            auto start = detail::Clock::now();
+            if (start >= deadline) throw Timeout("dial timed out");
+            auto until = start + (deadline - start) / int64_t(remaining--);
+            if (remaining) until = std::min(until, start + detail::Millis(750));
             if (target.relay) {
+                if (pending) {
+                    auto ready = [&] {
+                        sock.ensure_open();
+                        for (auto& link : sock.links) {
+                            if (link->online() && std::find(choices.begin(), choices.end(), link->url()) != choices.end()) {
+                                target.relay = link->url();
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (!sock.changed.wait_until(lock, until, ready)) continue;
+                }
                 auto route = sock.label(remote.id, *target.relay);
                 if (!route) throw Error("too many active relay peers");
                 target.addr = *route;
@@ -1892,10 +1912,6 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
                 if (!route) throw Error("cannot route to custom transport peer");
                 target.addr = *route;
             }
-            auto start = detail::Clock::now();
-            if (start >= deadline) throw Timeout("dial timed out");
-            auto until = start + (deadline - start) / int64_t(remaining--);
-            if (remaining) until = std::min(until, start + detail::Millis(750));
             auto c = picoquic_create_cnx(sock.engine.get(), picoquic_null_connection_id, picoquic_null_connection_id,
                                         target.addr.ptr(), picoquic_current_time(), 1, nullptr, nullptr, 1);
             if (!c) throw Error("cannot allocate QUIC connection");

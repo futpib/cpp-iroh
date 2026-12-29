@@ -23,6 +23,31 @@ static void verify(iroh::Connection& c, const std::string& url) {
     assert(paths.size() == 1 && paths[0].is_relay() && paths[0].relay == url);
 }
 
+static void offline(const iroh::RelayConfig& relay) {
+    iroh::EndpointConfig config;
+    config.relays = {relay};
+    config.timeout_ms = 150;
+    auto client = iroh::Endpoint::bind(config);
+    auto peer = iroh::Endpoint({"127.0.0.1", 0}).addr();
+    peer.addresses.clear();
+    peer.relays = {relay.url};
+    auto start = std::chrono::steady_clock::now();
+    try {
+        client.connect(peer, "offline");
+        throw iroh::Error("connected through an offline relay");
+    } catch (const iroh::Timeout&) {}
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    assert(elapsed >= std::chrono::milliseconds(100) && elapsed < std::chrono::seconds(2));
+    client.set_timeout(5000);
+    auto pending = client.connect_async(peer, "offline");
+    assert(pending.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+    client.close();
+    try {
+        pending.get();
+        throw iroh::Error("dial completed after close");
+    } catch (const iroh::Closed&) {}
+}
+
 static void dynamic(const iroh::RelayConfig& first, const iroh::RelayConfig& second) {
     iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
     a.set_relays({first, second});
@@ -134,6 +159,26 @@ static void partial(const std::vector<iroh::RelayConfig>& links) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 6 && std::string_view(argv[1]) == "startup") {
+            iroh::Endpoint server({"127.0.0.1", 0});
+            server.use_relay(argv[2], argv[3]);
+            server.listen({"startup"});
+            auto ticket = server.addr();
+            ticket.addresses.push_back({"127.0.0.1", uint16_t(std::stoi(argv[5]))});
+            iroh::EndpointConfig config;
+            config.timeout_ms = 3000;
+            config.relays = {{argv[2], argv[3]}};
+            config.relays[0].http_proxy = iroh::Address{"127.0.0.1", uint16_t(std::stoi(argv[4]))};
+            auto client = iroh::Endpoint::bind(config);
+            assert(client.addr().relays.empty());
+            auto c = client.connect(ticket, "startup"), d = server.accept();
+            verify(c, argv[2]);
+            c.send_datagram("started");
+            assert(d.read_datagram() == "started");
+            c.close();
+            d.wait_closed();
+            return 0;
+        }
         if (argc == 5 && std::string_view(argv[1]) == "proxy") {
             iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
             iroh::RelayConfig relay{argv[2], argv[3]};
@@ -165,6 +210,7 @@ int main(int argc, char** argv) {
         report({first, argv[2], uint16_t(std::stoi(argv[6]))}, {second, argv[4], uint16_t(std::stoi(argv[7]))}, v6);
         if (v6) return 0;
         std::vector<iroh::RelayConfig> options{{argv[5], argv[2]}, {first, argv[2]}, {second, argv[4]}};
+        offline(options[0]);
         dynamic(options[1], options[2]);
         iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
         a.set_relays(options);

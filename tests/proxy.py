@@ -8,7 +8,7 @@ from threading import Thread
 
 
 @contextmanager
-def tunnel(target_port, allow=True, hostname="localhost"):
+def tunnel(target_port, allow=True, hostname="localhost", ready=None):
     authority = f"{hostname}:{target_port}"
     expected = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n".encode()
     requests = []
@@ -26,6 +26,8 @@ def tunnel(target_port, allow=True, hostname="localhost"):
             requests.append(data)
             if data != expected or not allow:
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                return
+            if ready is not None and not ready.wait(5):
                 return
             try:
                 with socket.create_connection(("127.0.0.1", target_port), timeout=5) as server:
