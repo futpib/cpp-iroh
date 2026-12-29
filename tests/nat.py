@@ -280,8 +280,10 @@ def main():
         restore(a, b, env, CPP)
         restore(a, b, env, RUST)
         disrupt(a, b, env, RUST, CPP, 0)
-        # The receiver has only sent ACKs before its first 64 KiB window update.
-        disrupt(a, b, dict(env, IROH_TEST_EARLY_LOSS="1"), CPP, RUST, 64)
+        # Cut before the first 64 KiB window update, with different amounts
+        # of data outstanding when the receiver stops using the direct path.
+        for limit in [32, 48, 64]:
+            disrupt(a, b, dict(env, IROH_TEST_EARLY_LOSS="1"), CPP, RUST, limit)
         disrupt(a, b, env, CPP, CPP, 256)
         disrupt(a, b, env, RUST, CPP, 256)
         disrupt(a, b, env, CPP, RUST, 256)

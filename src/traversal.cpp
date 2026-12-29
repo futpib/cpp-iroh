@@ -252,7 +252,9 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
         if (check_after_) next = std::min(next, check_after_);
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
-            if (!direct_ip(p) || !validated(p) || p->nb_retransmit < 3 || !p->last_packet_received_at) continue;
+            // Start the grace timer when we stop selecting the path. Once
+            // traffic moves to the relay there may be no further direct PTO.
+            if (!direct_ip(p) || !validated(p) || usable(p) || !p->last_packet_received_at) continue;
             auto expires = p->last_packet_received_at + std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
             if (now >= expires) picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
             else next = std::min(next, expires);
