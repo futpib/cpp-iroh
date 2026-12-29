@@ -31,6 +31,16 @@ static void exchange(iroh::Endpoint& client, iroh::Endpoint& server, std::string
     auto d = server.accept();
     expect(c, server.id(), protocol, resumed, early);
     expect(d, client.id(), protocol, resumed, early);
+    std::array<uint8_t, 48> binding, remote;
+    c.export_keying_material(binding, "EXPORTER-cpp-iroh-test", message);
+    d.export_keying_material(remote, "EXPORTER-cpp-iroh-test", message);
+    assert(binding == remote);
+    d.export_keying_material(remote, "EXPORTER-cpp-iroh-test", "another context");
+    assert(binding != remote);
+    try {
+        d.export_keying_material(remote, "bad\0label"sv);
+        throw std::runtime_error("invalid exporter label accepted");
+    } catch (const iroh::Error&) {}
     auto rx = d.accept_bi();
     assert(stream.id() == 0 && rx.id() == 0);
     assert(rx.read_to_end(message.size()) == message);
@@ -44,9 +54,32 @@ static void exchange(iroh::Endpoint& client, iroh::Endpoint& server, std::string
 
 int main() {
     try {
+        for (bool hybrid : {false, true}) {
+            iroh::Endpoint client({"127.0.0.1", 0}), listener({"127.0.0.1", 0});
+            client.set_key_exchange(hybrid ? iroh::KeyExchange::hybrid_only : iroh::KeyExchange::x25519_only);
+            listener.set_key_exchange(hybrid ? iroh::KeyExchange::x25519_only : iroh::KeyExchange::hybrid_only);
+            listener.listen({"strict"});
+            client.set_timeout(1500);
+            try {
+                client.connect(listener.addr(), "strict");
+                throw std::runtime_error("non-overlapping key exchanges connected");
+            } catch (const iroh::Error&) {}
+            assert(!listener.metrics().incoming && !client.metrics().outgoing);
+        }
         iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0}), server({"127.0.0.1", 0});
         server.set_accept_0rtt(true);
+        server.set_key_exchange(iroh::KeyExchange::hybrid_only);
         server.listen({"one", "two"});
+        a.set_max_tls_tickets(0);
+        exchange(a, server, "one", false, false);
+        exchange(a, server, "one", false, false);
+        a.set_max_tls_tickets(1);
+        exchange(a, server, "one", false, false);
+        exchange(a, server, "one", true, true);
+        exchange(a, server, "two", false, false);
+        exchange(a, server, "one", false, false);
+        a.clear_sessions();
+        a.set_max_tls_tickets(256);
         exchange(a, server, "one", false, false);
         exchange(a, server, "one", true, true);
         exchange(a, server, "one", true, false, false);

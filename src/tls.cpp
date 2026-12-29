@@ -36,15 +36,15 @@ void Tickets::clear() {
 
 void Tickets::prune() {
     auto now = picoquic_current_time();
-    auto prune_list = [now](auto& list) {
+    auto prune_list = [now](auto& list, size_t limit) {
         for (auto it = list.begin(); it != list.end();) {
             if ((*it)->expires <= now) it = list.erase(it);
             else ++it;
         }
-        while (list.size() >= 256) list.pop_front();
+        while (list.size() > limit) list.pop_front();
     };
-    prune_list(issued);
-    prune_list(received);
+    prune_list(issued, max_issued);
+    prune_list(received, max_received);
 }
 
 bool Auth::authenticated(ptls_t* tls) const {
@@ -94,6 +94,7 @@ constexpr uint32_t lifetime = 600;
 
 int save_ticket(ptls_save_ticket_t*, ptls_t* tls, ptls_iovec_t input, const ptls_save_ticket_properties_t* props) {
     auto& auth = state(tls);
+    if (!auth.tickets->max_received) return 0;
     auto alpn = ptls_get_negotiated_protocol(tls);
     if (!auth.authenticated(tls) || !alpn || !props || !props->lifetime || !input.len || input.len > 65535)
         return 0;
@@ -105,8 +106,8 @@ int save_ticket(ptls_save_ticket_t*, ptls_t* tls, ptls_iovec_t input, const ptls
     ticket->early = props->early_data && props->max_early_data_size == UINT32_MAX;
     ticket->limits = c->remote_parameters;
     ticket->data.assign(input.base, input.base + input.len);
-    auth.tickets->prune();
     auth.tickets->received.push_back(std::move(ticket));
+    auth.tickets->prune();
     return 0;
 }
 
@@ -131,6 +132,7 @@ int session_ticket(ptls_encrypt_ticket_t*, ptls_t* tls, int issue, ptls_buffer_t
         memcpy(dst->base + dst->off, handle.data(), handle.size());
         dst->off += handle.size();
         list.push_back(std::move(ticket));
+        if (list.size() > Tickets::max_issued) list.pop_front();
         return 0;
     }
     for (auto it = list.begin(); it != list.end(); ++it) {
@@ -203,6 +205,7 @@ void configure_tls(picoquic_quic_t* quic, Identity& identity) {
     static ptls_verify_certificate_t verifier{certificate, algos};
     auto config = static_cast<ptls_context_t*>(quic->tls_master_ctx);
     config->use_raw_public_keys = 1;
+    config->use_exporter = 1;
     config->require_client_authentication = 1;
     config->require_dhe_on_psk = 1;
     config->authenticated_tickets = 1;

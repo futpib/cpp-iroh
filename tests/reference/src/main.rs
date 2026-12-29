@@ -154,6 +154,25 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
     }
 }
 
+async fn binding(c: &iroh::endpoint::Connection, serve: bool) {
+    let mut value = [0; 32];
+    c.export_keying_material(&mut value, b"EXPORTER-Channel-Binding", &[])
+        .unwrap();
+    if serve {
+        let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+        assert!(rx.read_to_end(32).await.unwrap() == value);
+        tx.write_all(b"ok").await.unwrap();
+        tx.finish().unwrap();
+        c.closed().await;
+    } else {
+        let (mut tx, mut rx) = c.open_bi().await.unwrap();
+        tx.write_all(&value).await.unwrap();
+        tx.finish().unwrap();
+        assert_eq!(rx.read_to_end(2).await.unwrap(), b"ok");
+        c.close(0u32.into(), b"done");
+    }
+}
+
 async fn datagrams(c: &iroh::endpoint::Connection, serve: bool) {
     if env::var_os("IROH_TEST_NO_DATAGRAM").is_some() {
         assert_eq!(c.max_datagram_size(), None);
@@ -410,6 +429,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_BINDING").is_some() {
+                return binding(&c, true).await;
+            }
             if env::var_os("IROH_TEST_DATAGRAMS").is_some() {
                 return datagrams(&c, true).await;
             }
@@ -457,6 +479,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_BINDING").is_some() {
+                return binding(&c, false).await;
+            }
             if env::var_os("IROH_TEST_DATAGRAMS").is_some() {
                 return datagrams(&c, false).await;
             }

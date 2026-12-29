@@ -342,6 +342,24 @@ static void interfaces(std::string ip) {
     check(ep.addr().addresses.empty());
 }
 
+static void binding(iroh::Connection& c, bool serve) {
+    std::array<uint8_t, 32> value;
+    c.export_keying_material(value, "EXPORTER-Channel-Binding");
+    auto data = std::string_view(reinterpret_cast<const char*>(value.data()), value.size());
+    auto stream = serve ? c.accept_bi() : c.open_bi();
+    if (serve) {
+        check(stream.read_to_end(32) == data);
+        stream.write_all("ok");
+        stream.finish();
+        c.wait_closed();
+    } else {
+        stream.write_all(data);
+        stream.finish();
+        check(stream.read_to_end(2) == "ok");
+        c.close();
+    }
+}
+
 static iroh::CipherSuite suite(std::string_view name) {
     if (name == "aes128") return iroh::CipherSuite::aes128_gcm_sha256;
     if (name == "aes256") return iroh::CipherSuite::aes256_gcm_sha384;
@@ -372,6 +390,9 @@ int main(int argc, char** argv) {
             ep.set_transport_config(config);
         }
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) ep.set_cipher_suites({suite(cipher)});
+        if (std::getenv("IROH_TEST_BINDING"))
+            ep.set_key_exchange(std::getenv("IROH_TEST_CLASSICAL") ? iroh::KeyExchange::x25519_only :
+                                                                     iroh::KeyExchange::hybrid_only);
         std::unique_ptr<CustomPair> adapter;
         if (fd) {
             adapter = std::make_unique<CustomPair>(ep, std::stoi(fd), serve);
@@ -458,6 +479,10 @@ int main(int argc, char** argv) {
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) check(c.cipher_suite() == suite(cipher));
+        if (std::getenv("IROH_TEST_BINDING")) {
+            binding(c, serve);
+            return 0;
+        }
         if (upgrade && !std::getenv("IROH_TEST_BLOCKED")) {
             check(c.multipath());
             c.wait_direct();

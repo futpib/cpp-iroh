@@ -67,6 +67,14 @@ def datagrams():
     print("Batch datagrams and negotiated stream-only connections OK", flush=True)
 
 
+def binding():
+    for policy in [{}, {"IROH_TEST_CLASSICAL": "1"}]:
+        with patch.dict(os.environ, IROH_TEST_BINDING="1", **policy):
+            exchange(RUST, CPP, "127.0.0.1")
+            exchange(CPP, RUST, "127.0.0.1")
+    print("TLS exporter channel binding for both key exchange policies OK", flush=True)
+
+
 def ciphers():
     suites = sp.check_output([CPP, "ciphers"], text=True).split()
     assert "chacha" in suites
@@ -240,6 +248,7 @@ if __name__ == "__main__":
         exchange(CPP, RUST, "127.0.0.1")
         print("Classical X25519 fallback OK", flush=True)
     print("Testing X25519MLKEM768", flush=True)
+    binding()
     ciphers()
     datagrams()
     with patch.dict(os.environ, IROH_TEST_ALPN_FALLBACK="1", IROH_TEST_BINARY="1"):

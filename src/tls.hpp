@@ -30,6 +30,8 @@ struct Ticket {
 };
 
 struct Tickets {
+    static constexpr size_t max_issued = 256;
+    size_t max_received = 256;
     std::deque<std::unique_ptr<Ticket>> issued, received;
     void clear();
     void prune();

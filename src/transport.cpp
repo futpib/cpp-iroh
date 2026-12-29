@@ -1666,6 +1666,28 @@ void Endpoint::set_cipher_suites(const std::vector<CipherSuite>& order) {
     socket_->tickets.clear();
 }
 
+void Endpoint::set_key_exchange(KeyExchange policy) {
+    int group;
+    switch (policy) {
+    case KeyExchange::prefer_hybrid: group = 0; break;
+    case KeyExchange::hybrid_only: group = PTLS_GROUP_X25519MLKEM768; break;
+    case KeyExchange::x25519_only: group = PTLS_GROUP_X25519; break;
+    default: throw Error("unknown key exchange policy");
+    }
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
+    if (picoquic_set_key_exchange(socket_->engine.get(), group)) throw Error("unsupported key exchange");
+    socket_->tickets.clear();
+}
+
+void Endpoint::set_max_tls_tickets(size_t count) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    socket_->tickets.max_received = count;
+    socket_->tickets.prune();
+}
+
 void Endpoint::set_accept_0rtt(bool enabled) {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
@@ -1901,6 +1923,21 @@ bool Connection::incoming() const { return !session_->state->client; }
 std::string Connection::alpn() const { return session_->state->alpn; }
 bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
 CipherSuite Connection::cipher_suite() const { return session_->state->cipher; }
+void Connection::export_keying_material(std::span<uint8_t> output, std::string_view label,
+                                        std::string_view context) const {
+    if (label.empty() || label.size() > 249 || label.contains('\0')) throw Error("invalid TLS exporter label");
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    auto tls = detail::tls_handle(s.conn);
+    if (output.size() > 255 * ptls_get_cipher(tls)->hash->digest_size)
+        throw Error("TLS exporter output too long");
+    if (output.empty()) return;
+    auto input = ptls_iovec_init(context.data(), context.size());
+    if (ptls_export_secret(tls, output.data(), output.size(), std::string(label).c_str(), input, 0))
+        throw Error("TLS exporter failed");
+}
+
 bool Connection::resumed() const { return session_->state->resumed; }
 bool Connection::early_data_accepted() const { return session_->state->early_data; }
 

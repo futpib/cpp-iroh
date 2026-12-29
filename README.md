@@ -129,13 +129,15 @@ Use `c.max_datagram_size()` to check the negotiated payload limit. An empty opti
 
 The outgoing queue defaults to 1 MiB including frame overhead. Ordinary sends can evict older datagrams. Inspect `c.datagram_send_buffer_space()` or use `send_datagram_wait` to wait for room. The incoming queue keeps the most recent 128 datagrams by default. Adjust `datagram_send_buffer` (bytes) and `datagram_receive_queue` (packet count) on the transport config. Connection stats count outbound evictions separately from receive drops. See [the configuration test](tests/config.cpp).
 
-## TLS cipher selection
+## TLS configuration
 
 `iroh::Endpoint::supported_cipher_suites()` lists the default TLS 1.3 preferences on this CPU. On supported x86-64 CPUs the library uses picotls Fusion for AES-128-GCM and AES-256-GCM. ChaCha20-Poly1305 remains available on all supported systems. To restrict the list, call `ep.set_cipher_suites({iroh::CipherSuite::chacha20_poly1305_sha256})` before connecting or listening. Changing suites clears cached sessions. Read `connection.cipher_suite()` for the negotiated result.
 
+Call `ep.set_key_exchange(iroh::KeyExchange::hybrid_only)` to require X25519MLKEM768. The other policies are `prefer_hybrid` (default) and `x25519_only`. Set this before using the endpoint. An authenticated connection exposes the TLS exporter via `connection.export_keying_material(output, label, context)`. Supply a writable byte span, a nonempty label of at most 249 bytes without NUL and an optional binary context. For a TLS channel binding use a 32-byte buffer, the label `EXPORTER-Channel-Binding` and an empty context.
+
 ## Resuming a session
 
-Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction and a ten-minute lifetime. Call `ep.clear_sessions()` to forget them. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.
+Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction by default and a ten-minute lifetime. Call `ep.set_max_tls_tickets(n)` to resize the client cache. Zero disables saving client tickets. Call `ep.clear_sessions()` to forget tickets in both directions. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.
 
 Regular `connect` waits for authentication. For a request that is safe to replay, the client can send it with the handshake on the first bidirectional stream.
 

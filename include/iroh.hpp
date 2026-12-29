@@ -6,6 +6,7 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -222,6 +223,8 @@ struct TransportConfig {
     bool operator==(const TransportConfig&) const = default;
 };
 
+enum class KeyExchange { prefer_hybrid, hybrid_only, x25519_only };
+
 enum class CipherSuite : uint16_t {
     aes128_gcm_sha256 = 0x1301, aes256_gcm_sha384 = 0x1302, chacha20_poly1305_sha256 = 0x1303
 };
@@ -290,6 +293,8 @@ public:
     std::string alpn() const;
     bool hybrid_key_exchange() const;
     CipherSuite cipher_suite() const;
+    void export_keying_material(std::span<uint8_t> output, std::string_view label,
+                                std::string_view context = {}) const;
     bool resumed() const;
     bool early_data_accepted() const;
     bool multipath() const;
@@ -450,6 +455,8 @@ public:
     Connection accept();
     static std::vector<CipherSuite> supported_cipher_suites();
     void set_cipher_suites(const std::vector<CipherSuite>& order);
+    void set_key_exchange(KeyExchange policy);
+    void set_max_tls_tickets(size_t count);
     void set_accept_0rtt(bool enabled);
     void clear_sessions();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);
