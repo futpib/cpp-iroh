@@ -18,6 +18,13 @@ class Directory(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         self.server.update = self.rfile.read(int(self.headers["content-length"]))
+        if getattr(self.server, "automatic", False):
+            self.server.attempts += 1
+            if self.server.attempts == 1:
+                self.send_error(503)
+                return
+            self.server.payload = self.server.update
+            self.server.updates.append(self.server.payload)
         self.send_response(204)
         self.end_headers()
 
@@ -68,6 +75,14 @@ def main():
                 result = sp.run(cmd, timeout=10, capture_output=True, text=True)
                 assert result.returncode == 1 and "invalid Pkarr signature" in result.stderr, result
                 print("Rust and C++ verified each other's signed addresses, rejected altered data")
+                http.automatic = True
+                http.attempts, http.updates = 0, []
+                ticket = sp.check_output([*cmd[:-1], "auto"], text=True, timeout=12).strip()
+                assert len(http.updates) >= 3
+                assert http.updates[0][72:] == http.updates[1][72:] != http.updates[-1][72:]
+                packet.write_bytes(http.updates[-1])
+                sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
+                print("ID-only dial, retry, republish, address change and Rust verification OK")
             finally:
                 http.shutdown()
                 thread.join()

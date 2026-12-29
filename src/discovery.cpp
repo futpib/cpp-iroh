@@ -2,7 +2,12 @@
 
 #include <arpa/inet.h>
 #include <crypto_sign_ed25519.h>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <ctime>
+#include <mutex>
+#include <thread>
 
 namespace iroh {
 namespace {
@@ -184,4 +189,86 @@ void detail::publish(const Pkarr& service, const Identity& identity, const Endpo
     request_pkarr(service, addr.id, payload);
 }
 
+namespace detail {
+
+// Signing and HTTPS may block. The endpoint worker only replaces the latest
+// address, so a slow directory never delays UDP or queues stale updates.
+struct Publisher::Impl {
+    const Identity& identity;
+    DiscoveryConfig config;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::optional<EndpointAddr> latest;
+    PublishStatus status;
+    bool dirty = false, stopping = false;
+    std::thread worker;
+
+    Impl(const Identity& id, DiscoveryConfig cfg)
+        : identity(id), config(std::move(cfg)), worker([this] { run(); }) {}
+
+    ~Impl() {
+        {
+            std::lock_guard guard(mutex);
+            stopping = true;
+            changed.notify_one();
+        }
+        worker.join();
+    }
+
+    void run() {
+        using namespace std::chrono;
+        uint32_t backoff = 250;
+        std::unique_lock lock(mutex);
+        while (!stopping) {
+            if (!latest) {
+                changed.wait(lock, [this] { return stopping || dirty; });
+                continue;
+            }
+            auto addr = *latest;
+            dirty = false;
+            lock.unlock();
+            std::string error;
+            try {
+                publish(*config.pkarr, identity, addr, config.ttl);
+            } catch (const std::exception& e) {
+                error = e.what();
+            }
+            lock.lock();
+            uint32_t delay;
+            status.last_error = error;
+            if (error.empty()) {
+                ++status.published;
+                delay = config.republish_ms;
+                backoff = 250;
+            } else {
+                ++status.failures;
+                delay = backoff;
+                backoff = std::min(backoff * 2, 60000u);
+            }
+            changed.wait_for(lock, milliseconds(delay), [this] { return stopping || dirty; });
+        }
+    }
+};
+
+Publisher::Publisher(const Identity& identity, DiscoveryConfig config)
+    : impl_(std::make_unique<Impl>(identity, std::move(config))) {}
+Publisher::~Publisher() = default;
+
+void Publisher::update(EndpointAddr addr) {
+    auto& p = *impl_;
+    if (p.config.publish == PublishMode::relay_only) addr.addresses.clear();
+    std::lock_guard guard(p.mutex);
+    if (!p.latest && addr.addresses.empty() && addr.relays.empty()) return;
+    if (p.latest && p.latest->addresses == addr.addresses && p.latest->relays == addr.relays) return;
+    p.latest = std::move(addr);
+    p.dirty = true;
+    p.changed.notify_one();
+}
+
+PublishStatus Publisher::status() const {
+    std::lock_guard guard(impl_->mutex);
+    return impl_->status;
+}
+
+}
 }

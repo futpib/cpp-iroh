@@ -124,12 +124,26 @@ private:
     std::shared_ptr<detail::Session> session_;
 };
 
-// Network requests are made only by an explicit resolve() or publish().
 struct Pkarr {
     std::string url = "https://dns.iroh.link/pkarr";
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint32_t timeout_ms = 10000;
     EndpointAddr resolve(EndpointId id) const;
+};
+
+enum class PublishMode { disabled, relay_only, all };
+
+struct DiscoveryConfig {
+    std::optional<Pkarr> pkarr = Pkarr{};
+    PublishMode publish = PublishMode::disabled;
+    uint32_t republish_ms = 300000;
+    uint32_t ttl = 30;
+};
+
+struct PublishStatus {
+    uint64_t published = 0;
+    uint64_t failures = 0;
+    std::string last_error;
 };
 
 class Endpoint {
@@ -154,6 +168,11 @@ public:
     void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
+    void set_discovery(DiscoveryConfig config);
+    void clear_discovery();
+    PublishStatus publish_status() const;
+    EndpointAddr resolve(EndpointId remote) const;
+    Connection connect(EndpointId remote, std::string_view alpn);
     void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer = std::nullopt);
     Connection accept();
     void set_accept_0rtt(bool enabled);

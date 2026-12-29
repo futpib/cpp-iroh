@@ -92,7 +92,11 @@ fn discovery(mode: &str, path: &str) {
         let packet =
             SignedPacket::from_relay_payload(&key.public(), &std::fs::read(path).unwrap()).unwrap();
         let found = EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
-        assert_eq!(found.into_endpoint_addr(), addr);
+        let expected = match env::args().nth(3) {
+            Some(s) => s.parse::<EndpointTicket>().unwrap().endpoint_addr().clone(),
+            None => addr,
+        };
+        assert_eq!(found.into_endpoint_addr(), expected);
     }
 }
 

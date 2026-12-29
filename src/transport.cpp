@@ -197,6 +197,8 @@ struct Socket {
     uint16_t next_port = 10240;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
+    std::optional<DiscoveryConfig> directory;
+    std::unique_ptr<Publisher> publisher;
     std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
     std::deque<std::shared_ptr<State>> pending;
     std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
@@ -274,6 +276,7 @@ struct Socket {
         for (auto& port : sockets.ports) port->fd.reset();
         monitor.fd.reset();
         auto retired = std::move(links);
+        auto old_publisher = std::move(publisher);
         lock.unlock();
     }
 
@@ -545,6 +548,30 @@ struct Socket {
         return result;
     }
 
+    EndpointAddr address() const {
+        EndpointAddr result;
+        result.id = identity.id;
+        if (links.empty() || automatic) result.addresses = advertised();
+        for (auto& link : links)
+            if (link->online()) result.relays.push_back(link->url());
+        return result;
+    }
+
+    void configure_discovery(std::optional<DiscoveryConfig> config) {
+        std::lock_guard guard(shutdown_mutex);
+        Lock lock(mutex);
+        ensure_open();
+        auto retired = std::move(publisher);
+        directory = std::move(config);
+        lock.unlock();
+        retired.reset();
+        lock.lock();
+        if (directory && directory->publish != PublishMode::disabled) {
+            publisher = std::make_unique<Publisher>(identity, *directory);
+            publisher->update(address());
+        }
+    }
+
     void receive_udp(UdpPort& port, uint8_t* buf) {
         auto& local = port.local;
         for (unsigned i = 0; i < 64; ++i) {
@@ -716,6 +743,7 @@ struct Socket {
                             }
                         }
                     }
+                    if (publisher) publisher->update(address());
                     auto routes = advertised();
                     for (auto& [c, s] : sessions) {
                         if (!s->ready || s->closed) continue;
@@ -842,12 +870,7 @@ std::vector<Address> Endpoint::bound_sockets() const {
 
 EndpointAddr Endpoint::addr() const {
     std::lock_guard guard(socket_->mutex);
-    EndpointAddr result;
-    result.id = id();
-    if (socket_->links.empty() || socket_->automatic) result.addresses = socket_->advertised();
-    for (auto& link : socket_->links)
-        if (link->online()) result.relays.push_back(link->url());
-    return result;
+    return socket_->address();
 }
 
 void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
@@ -902,6 +925,29 @@ void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uin
         socket_->ensure_open();
     }
     detail::publish(service, socket_->identity, advertised, ttl);
+}
+
+void Endpoint::set_discovery(DiscoveryConfig config) {
+    if (!config.pkarr || !config.pkarr->timeout_ms) throw Error("invalid Pkarr service");
+    if (config.publish != PublishMode::disabled && (!config.ttl || !config.republish_ms))
+        throw Error("invalid publishing interval");
+    socket_->configure_discovery(std::move(config));
+}
+
+void Endpoint::clear_discovery() { socket_->configure_discovery(std::nullopt); }
+
+PublishStatus Endpoint::publish_status() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->publisher ? socket_->publisher->status() : PublishStatus{};
+}
+
+EndpointAddr Endpoint::resolve(EndpointId remote) const {
+    detail::Lock lock(socket_->mutex);
+    socket_->ensure_open();
+    if (!socket_->directory) throw Error("no address lookup service configured");
+    auto config = *socket_->directory;
+    lock.unlock();
+    return config.pkarr->resolve(remote);
 }
 
 void Endpoint::use_direct() {
@@ -965,6 +1011,10 @@ void Endpoint::clear_sessions() {
     socket_->tickets.clear();
 }
 
+Connection Endpoint::connect(EndpointId remote, std::string_view alpn) {
+    return connect(EndpointAddr{remote, {}, {}}, alpn);
+}
+
 Connection Endpoint::connect(const EndpointAddr& remote, std::string_view alpn) {
     bool queued = false;
     return dial(remote, alpn, std::nullopt, queued);
@@ -984,13 +1034,21 @@ std::pair<Connection, Stream> Endpoint::connect_0rtt(const EndpointAddr& remote,
     return {c, stream};
 }
 
-Connection Endpoint::dial(const EndpointAddr& remote, std::string_view alpn,
+Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
                           std::optional<std::string_view> request, bool& queued) {
     detail::validate_alpn(alpn);
-    if (remote.id == id()) throw Error("cannot connect to self");
+    if (requested.id == id()) throw Error("cannot connect to self");
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
     sock.ensure_open();
+    std::optional<EndpointAddr> found;
+    if (requested.addresses.empty() && requested.relays.empty() && sock.directory) {
+        lock.unlock();
+        found = resolve(requested.id);
+        lock.lock();
+        sock.ensure_open();
+    }
+    const auto& remote = found ? *found : requested;
     struct Target {
         detail::NetAddr addr;
         std::optional<size_t> relay;

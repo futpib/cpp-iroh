@@ -74,7 +74,16 @@ auto connection = ep.connect(peer, "my-protocol/1");
 
 `resolve` makes an HTTPS request to `https://dns.iroh.link/pkarr` by default and verifies the signed DNS packet against the requested endpoint ID. Set `directory.url` and `directory.ca_bundle` for a private service. Returned addresses can be stale. Validate the destinations against your application's network policy before dialing.
 
-Nothing is published automatically. Calling `ep.publish(directory, ep.addr())` explicitly advertises the addresses in that argument, including any private addresses, to the configured service. The call sends one signed update with a default DNS TTL of 60 seconds. It does not schedule refreshes. Use a stable seed for a persistent ID.
+Alternatively, enable lookup on the endpoint and dial a bare ID or a ticket with no addresses.
+
+```cpp
+ep.set_discovery({directory});
+auto connection = ep.connect(iroh::EndpointId::parse(id_hex), "my-protocol/1");
+```
+
+Lookup alone keeps publication off. To publish automatically, use `ep.set_discovery({directory, iroh::PublishMode::relay_only})` for relay URLs or `iroh::PublishMode::all` to include IP addresses, including private addresses. A separate worker signs and sends changes, refreshes every five minutes with a 30-second DNS TTL, and retries failures with backoff. Check `ep.publish_status()` for counts and the most recent error. `ep.clear_discovery()` stops the worker and disables lookup. It cannot recall records that have already been sent.
+
+For one signed update, call `ep.publish(directory, ep.addr())`. This sends every address in the argument with a default DNS TTL of 60 seconds. Use a stable seed for a persistent ID.
 
 ## Relays
 
@@ -99,7 +108,7 @@ Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microsecond
 - Choose the same ALPN on both sides (1–255 opaque bytes, including embedded NULs). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
 - Blocking API with one QUIC worker per endpoint and a separate WebSocket worker for each configured relay. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
-- This is an experimental transport subset. No automatic publishing, blobs, gossip or docs. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
+- This is an experimental transport subset. Blobs, gossip and docs are separate protocols. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
 
 ## Verification
 
