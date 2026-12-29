@@ -236,6 +236,9 @@ if __name__ == "__main__":
     concurrent()
     with patch.dict(os.environ, IROH_TEST_ROUTER="1"):
         concurrent()
+    with patch.dict(os.environ, IROH_TEST_RETRY="1"):
+        print("Requiring QUIC Retry on the C++ listener", flush=True)
+        exchange(CPP, RUST, "127.0.0.1")
     migration(CPP)
     migration(RUST)
     for flag in ["IROH_TEST_DUAL", "IROH_TEST_REBIND"]:

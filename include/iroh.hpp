@@ -119,6 +119,7 @@ private:
 class Connection {
 public:
     EndpointId remote_id() const;
+    bool incoming() const;
     std::string alpn() const;
     bool hybrid_key_exchange() const;
     bool resumed() const;
@@ -151,6 +152,21 @@ private:
     friend class Endpoint;
     explicit Connection(std::shared_ptr<detail::Session> session);
     std::shared_ptr<detail::Session> session_;
+};
+
+struct Rejection {
+    uint64_t code = 1;
+    std::string reason = "connection rejected";
+};
+
+struct Rejected : Error {
+    explicit Rejected(const Rejection& value) : Error(value.reason), code(value.code) {}
+    uint64_t code;
+};
+
+struct EndpointHooks {
+    std::function<std::optional<Rejection>(const EndpointAddr&, std::string_view)> before_connect{};
+    std::function<std::optional<Rejection>(const Connection&)> after_handshake{};
 };
 
 struct Pkarr {
@@ -211,6 +227,9 @@ public:
     EndpointAddr resolve(EndpointId remote) const;
     Connection connect(EndpointId remote, std::string_view alpn);
     void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer = std::nullopt);
+    void add_hooks(EndpointHooks hooks);
+    void clear_hooks();
+    void set_require_retry(bool enabled);
     Connection accept();
     void set_accept_0rtt(bool enabled);
     void clear_sessions();

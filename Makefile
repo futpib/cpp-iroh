@@ -29,7 +29,7 @@ build/%: tests/%.cpp build/libiroh.a
 build/retirement: tests/retirement.c build/libiroh.a
 	$(FTLC) -Wall -Wextra -Werror $(INCLUDES) -include src/dependency-warnings.h $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths build/async
+check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths build/async build/hooks
 	./build/unit
 	./build/concurrency
 	./build/sessions
@@ -38,6 +38,7 @@ check: build/unit build/concurrency build/sessions build/streams build/lifecycle
 	./build/retirement
 	./build/paths
 	./build/async
+	./build/hooks
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml

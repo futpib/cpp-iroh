@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
             check(ep.addr().addresses.empty() != upgrade);
         }
         if (std::getenv("IROH_TEST_SESSIONS")) ep.set_accept_0rtt(true);
+        if (std::getenv("IROH_TEST_RETRY")) ep.set_require_retry(true);
         bool multi = argv[1] == "multi"sv;
         if (multi || serve) ep.listen({std::string(alpn)}, argc == 5 ?
             std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt);

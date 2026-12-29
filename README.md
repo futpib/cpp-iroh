@@ -65,6 +65,21 @@ router.start(4);
 
 Configure handlers before starting. Each receives an authenticated connection and can use the ordinary blocking API. A handler exception closes its connection. `router.stats()` reports counts and the latest error. A started router owns the listener. Call `router.shutdown()` to close its endpoint, interrupt blocked operations, and join the handlers. The destructor does the same. Handlers doing work outside Iroh must arrange their own cancellation.
 
+### Endpoint hooks
+
+Use `ep.add_hooks` to check destinations before an outbound lookup or dial, and to authorize authenticated connections before returning them from `connect`, `accept` or dispatching them to a router.
+
+```cpp
+iroh::EndpointHooks policy;
+policy.after_handshake = [trusted](const iroh::Connection& c) -> std::optional<iroh::Rejection> {
+    if (c.incoming() && c.remote_id() != trusted) return iroh::Rejection{17, "unknown peer"};
+    return std::nullopt;
+};
+ep.add_hooks(std::move(policy));
+```
+
+Here `trusted` is an `iroh::EndpointId`. The optional `before_connect` callback takes the requested `EndpointAddr` and ALPN. Hooks run in registration order on the calling threads, which can run concurrently. Avoid capturing the endpoint by value in its own hooks. `clear_hooks()` removes the hooks for subsequent calls. Rejection raises `iroh::Rejected` locally. After authentication it also sends the close code and reason to the peer. Outbound connections using an after-handshake hook defer the first request until approval, including on resumption. To require a QUIC Retry on the listener, call `ep.set_require_retry(true)` before advertising.
+
 ## Streams and shutdown
 
 `write_all` queues data with bounded buffering. Call `finish()` to send FIN, then `wait_sent()` to wait for transport acknowledgment. If the application needs to know that the recipient processed a request, wait for an application response. On a bidirectional stream, finishing or canceling one direction leaves the other direction usable.

@@ -22,6 +22,7 @@ using Time = Clock::time_point;
 using Lock = std::unique_lock<std::mutex>;
 using Millis = std::chrono::milliseconds;
 constexpr size_t window = 256 * 1024;
+using Hooks = std::vector<std::shared_ptr<const EndpointHooks>>;
 
 uint64_t now() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
@@ -214,6 +215,7 @@ struct Socket {
     uint16_t next_port = 10240;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
+    Hooks hooks;
     std::optional<DiscoveryConfig> directory;
     std::unique_ptr<Publisher> publisher;
     std::map<picoquic_cnx_t*, std::shared_ptr<State>> sessions;
@@ -294,6 +296,7 @@ struct Socket {
         monitor.fd.reset();
         auto retired = std::move(links);
         auto old_publisher = std::move(publisher);
+        auto retired_hooks = std::move(hooks);
         lock.unlock();
     }
 
@@ -855,6 +858,26 @@ struct Session {
 
 namespace iroh {
 
+namespace {
+
+Connection authorize(Connection c, const detail::Hooks& hooks) {
+    for (auto& hook : hooks) {
+        if (!hook->after_handshake) continue;
+        try {
+            if (auto rejection = hook->after_handshake(c)) {
+                c.close(rejection->code, rejection->reason);
+                throw Rejected(*rejection);
+            }
+        } catch (...) {
+            if (!c.is_closed()) c.close(1, "endpoint hook failed");
+            throw;
+        }
+    }
+    return c;
+}
+
+}
+
 Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
     : socket_(std::make_shared<detail::Socket>(std::move(bind), seed)) {}
 
@@ -991,6 +1014,26 @@ void Endpoint::listen(const std::vector<std::string>& alpns, std::optional<Endpo
     socket_->listen(alpns, peer);
 }
 
+void Endpoint::add_hooks(EndpointHooks hooks) {
+    if (!hooks.before_connect && !hooks.after_handshake) throw Error("empty endpoint hooks");
+    auto added = std::make_shared<EndpointHooks>(std::move(hooks));
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    socket_->hooks.push_back(std::move(added));
+}
+
+void Endpoint::clear_hooks() {
+    detail::Hooks retired;
+    std::lock_guard guard(socket_->mutex);
+    retired.swap(socket_->hooks);
+}
+
+void Endpoint::set_require_retry(bool enabled) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    picoquic_set_cookie_mode(socket_->engine.get(), enabled ? 1 : 0);
+}
+
 Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> peer) {
     {
         std::lock_guard guard(socket_->mutex);
@@ -1021,7 +1064,10 @@ Connection Endpoint::accept() {
         sock.wake();
         throw Error("pending peer no longer matches the listener");
     }
-    return Connection(std::make_shared<detail::Session>(socket_, s));
+    auto hooks = sock.hooks;
+    auto session = std::make_shared<detail::Session>(socket_, s);
+    lock.unlock();
+    return authorize(Connection(std::move(session)), hooks);
 }
 
 void Endpoint::set_accept_0rtt(bool enabled) {
@@ -1065,6 +1111,23 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
     auto& sock = *socket_;
     detail::Lock lock(sock.mutex);
     sock.ensure_open();
+    // Snapshot hook order and run user code outside the transport lock.
+    auto hooks = sock.hooks;
+    bool allow_early = true;
+    if (!hooks.empty()) {
+        lock.unlock();
+        for (auto& hook : hooks) {
+            if (hook->after_handshake) allow_early = false;
+            if (hook->before_connect) {
+                if (auto rejection = hook->before_connect(requested, alpn)) {
+                    detail::validate_close(rejection->code, rejection->reason);
+                    throw Rejected(*rejection);
+                }
+            }
+        }
+        lock.lock();
+        sock.ensure_open();
+    }
     std::optional<EndpointAddr> found;
     if (requested.addresses.empty() && requested.relays.empty() && sock.directory) {
         lock.unlock();
@@ -1122,9 +1185,10 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         s->relay_choices = choices;
         s->alpn = std::string(alpn);
         picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : target.port->local.ptr());
+        std::shared_ptr<detail::Session> session;
         try {
             queued = false;
-            bool early = request && request->size() <= detail::window;
+            bool early = allow_early && request && request->size() <= detail::window;
             s->auth.resume(c, s->alpn, early);
             if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
             if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
@@ -1148,21 +1212,25 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
                 if (remaining) continue;
                 throw Error(std::string("unreachable Iroh destination: ") + strerror(s->route_error));
             }
-            return Connection(std::make_shared<detail::Session>(socket_, s));
+            session = std::make_shared<detail::Session>(socket_, s);
         } catch (const Timeout&) {
             if (s->conn) picoquic_delete_cnx(s->conn);
             if (!remaining) throw;
+            continue;
         } catch (...) {
             if (s->conn && !s->closed) picoquic_close(s->conn, 1);
             sock.wake();
             throw;
         }
+        lock.unlock();
+        return authorize(Connection(std::move(session)), hooks);
     }
     throw Timeout("dial timed out");
 }
 
 Connection::Connection(std::shared_ptr<detail::Session> session) : session_(std::move(session)) {}
 EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
+bool Connection::incoming() const { return !session_->state->client; }
 std::string Connection::alpn() const { return session_->state->alpn; }
 bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
 bool Connection::resumed() const { return session_->state->resumed; }
