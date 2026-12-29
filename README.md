@@ -103,6 +103,22 @@ Call `ep.bind_addr({"::1", 0})` on an IPv4 endpoint to add IPv6. Each bind retur
 
 Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microseconds and per-path QUIC byte counters. `c.wait_direct()` waits for a validated UDP path. The client can use `c.open_path(address)` to initiate validation of an additional route. To switch source ports or interfaces, call `c.open_path(address, ep.bind_addr(new_local))`. Check the new local and remote address pair appears in `c.paths()` before calling `c.abandon_path(old_id)`. Streams keep their identity across path changes.
 
+### Path selection and stream affinity
+
+The default `iroh::PathPolicy::prefer_direct` reserves the relay for fallback. `c.set_path_policy(iroh::PathPolicy::lowest_rtt)` favors the path with the lowest measured RTT, with ten percent hysteresis to avoid switching for small differences. `round_robin` makes all validated paths available. `c.prefer_path(id)` selects a primary path and allows failover. Setting a policy clears the preference.
+
+```cpp
+auto stream = c.open_uni();
+stream.set_priority(4);
+stream.set_affinity(iroh::StreamAffinity::block());
+stream.write_all("held until the path is ready");
+stream.set_affinity(iroh::StreamAffinity::sticky(path_id));
+stream.finish();
+stream.wait_sent();
+```
+
+A sticky stream uses only that path, including for retransmissions. If the path closes, assign a new path or call `stream.set_affinity(iroh::StreamAffinity::any())`. Blocking also holds FIN and does not recall data already in flight. Writes are bounded, so resume a paused stream before filling its send queue. Priorities use picoquic's 0–255 scale with smaller numbers first. The default is 9.
+
 ## Behavior and limits
 
 - Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing shares the timeout across matching addresses and retries unreachable or silent addresses. Authentication errors stop the dial.

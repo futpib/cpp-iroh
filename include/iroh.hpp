@@ -73,9 +73,25 @@ struct Session;
 struct Flow;
 }
 
+enum class PathPolicy { prefer_direct, lowest_rtt, round_robin };
+
+struct StreamAffinity {
+    enum class Mode { any, sticky, block };
+    Mode mode = Mode::any;
+    uint64_t path = 0;
+    static StreamAffinity any() { return {}; }
+    static StreamAffinity sticky(uint64_t id) { return {Mode::sticky, id}; }
+    static StreamAffinity block() { return {Mode::block, 0}; }
+    bool operator==(const StreamAffinity&) const = default;
+};
+
 class Stream {
 public:
     int64_t id() const { return id_; }
+    void set_affinity(StreamAffinity value);
+    StreamAffinity affinity() const;
+    void set_priority(uint8_t value);
+    uint8_t priority() const;
     void write_all(std::string_view data);
     void finish();
     void wait_sent();
@@ -103,6 +119,8 @@ public:
     bool early_data_accepted() const;
     bool multipath() const;
     std::vector<Path> paths() const;
+    void set_path_policy(PathPolicy policy);
+    void prefer_path(uint64_t id);
     void wait_direct();
     void open_path(const Address& remote, std::optional<Address> local = std::nullopt);
     void abandon_path(uint64_t id);

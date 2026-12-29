@@ -254,11 +254,34 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
             else next = std::min(next, expires);
         }
     }
-    bool direct = has_direct();
+    // A manual preference permits failover. A sticky stream is stricter
+    // and is checked separately at STREAM frame selection.
+    picoquic_path_t* selected = nullptr;
+    picoquic_path_t* best = nullptr;
+    picoquic_path_t* previous = nullptr;
+    bool direct = false, found = false;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto path = conn_->path[i];
         if (!validated(path)) continue;
-        bool backup = direct && relayed(path);
+        if (preferred == path->unique_path_id) found = true;
+        if (!usable(path) || (relayed(path) && !relay_online)) continue;
+        if (!relayed(path)) direct = true;
+        if (preferred == path->unique_path_id) selected = path;
+        if (fastest == path->unique_path_id) previous = path;
+        if (!best || path->smoothed_rtt < best->smoothed_rtt) best = path;
+    }
+    if (!found) preferred.reset();
+    if (!selected && best && policy == PathPolicy::lowest_rtt) {
+        // Keep the current path when the RTT difference is within ten percent.
+        selected = previous && previous->smoothed_rtt <= best->smoothed_rtt + best->smoothed_rtt / 10
+                     ? previous : best;
+        fastest = selected->unique_path_id;
+    }
+    for (int i = 0; i < conn_->nb_paths; ++i) {
+        auto path = conn_->path[i];
+        if (!validated(path)) continue;
+        bool backup = selected ? selected != path :
+            (policy == PathPolicy::prefer_direct && direct && relayed(path));
         if (backup != bool(path->path_is_backup))
             picoquic_set_path_status(conn_, path->unique_path_id,
                                      backup ? picoquic_path_status_backup : picoquic_path_status_available);

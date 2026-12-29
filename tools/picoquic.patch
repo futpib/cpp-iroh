@@ -1,6 +1,32 @@
 --- a/frames.c
 +++ b/frames.c
-@@ -4614,6 +4614,7 @@
+@@ -2242,6 +2242,7 @@
+     picoquic_stream_head_t* stream = picoquic_find_stream(cnx, packet->data_repeat_stream_id);
+     picoquic_path_t* affinity_path = (stream == NULL) ? NULL : stream->affinity_path;
+
++    if (stream != NULL && stream->n0_sticky) return affinity_path;
+     if (affinity_path != NULL && (affinity_path->nb_retransmit > 0 || affinity_path->path_is_demoted ||
+         !affinity_path->first_tuple->challenge_verified || affinity_path->first_tuple->p_remote_cnxid == NULL)) {
+         affinity_path = NULL;
+@@ -2256,13 +2257,15 @@
+     picosplay_node_t* node = picosplay_first(&cnx->queue_data_repeat_tree);
+     picoquic_packet_t* packet = (node == NULL) ? NULL : picoquic_queue_data_repeat_node_value(node);
+
+-    if (cnx->is_multipath_enabled && path_x != NULL) {
++    if (path_x != NULL) {
+         uint64_t refused_stream_id = UINT64_MAX;
+
+         while (packet != NULL) {
+             if (packet->data_repeat_stream_id != refused_stream_id) {
+                 picoquic_path_t* affinity_path = picoquic_data_repeat_affinity_path(cnx, packet);
+-                if (affinity_path == path_x || (affinity_path == NULL && !path_x->path_is_backup)) {
++                picoquic_stream_head_t* stream = picoquic_find_stream(cnx, packet->data_repeat_stream_id);
++                if ((stream == NULL || !stream->n0_blocked || stream->reset_requested) &&
++                    (!cnx->is_multipath_enabled || affinity_path == path_x || (affinity_path == NULL && !path_x->path_is_backup))) {
+                     break;
+                 }
+                 refused_stream_id = packet->data_repeat_stream_id;
+@@ -4614,6 +4617,7 @@
              (bytes = picoquic_frames_fixed_skip(bytes, bytes_max, reason_length)) != NULL &&
              cnx->remote_error_reason == NULL) {
              cnx->remote_error_reason = picoquic_string_create((char*)first_byte, (size_t)reason_length);
@@ -8,7 +34,7 @@
          }
      }
 
-@@ -4644,7 +4645,10 @@
+@@ -4644,7 +4648,10 @@
 
      if ((bytes = picoquic_frames_uint8_encode(bytes, bytes_max, picoquic_frame_type_application_close)) != NULL &&
          (bytes = picoquic_frames_varint_encode(bytes, bytes_max, cnx->application_error)) != NULL &&
@@ -20,7 +46,7 @@
          *is_pure_ack = 0;
      }
      else {
-@@ -4665,6 +4669,7 @@
+@@ -4665,6 +4672,7 @@
              (bytes = picoquic_frames_fixed_skip(bytes, bytes_max, reason_length)) != NULL &&
              cnx->remote_error_reason == NULL) {
              cnx->remote_error_reason = picoquic_string_create((char*)first_byte, (size_t)reason_length);
@@ -28,7 +54,7 @@
          }
      }
 
-@@ -7262,6 +7267,30 @@
+@@ -7262,6 +7270,30 @@
                              bytes = picoquic_decode_bdp_frame(cnx, bytes, bytes_max, current_time, addr_from, path_x);
                              ack_needed = 1;
                              break;
@@ -59,7 +85,7 @@
                          case picoquic_frame_type_observed_address_v4:
                          case picoquic_frame_type_observed_address_v6:
                              is_path_probing_frame = 1;
-@@ -7581,6 +7610,14 @@
+@@ -7581,6 +7613,14 @@
                      bytes = picoquic_skip_retire_connection_id_frame(bytes_before_type, bytes_max, 1);
                      *pure_ack = 0;
                      break;
@@ -174,7 +200,7 @@
          ptls_iovec_t* alpn_vec;
 --- a/picoquic_internal.h
 +++ b/picoquic_internal.h
-@@ -532,7 +532,7 @@
+@@ -533,7 +533,7 @@
 
  typedef struct st_picoquic_quic_t {
      void* tls_master_ctx;
@@ -183,7 +209,16 @@
      picoquic_stream_data_cb_fn default_callback_fn;
      void* default_callback_ctx;
      struct st_picomask_ctx_t* picomask_ctx;
-@@ -1426,10 +1426,12 @@
+@@ -796,6 +796,8 @@
+     * Uncontrolled manipulation will lead to errors.
+     */
+     uint8_t stream_priority;
++    unsigned int n0_blocked : 1;
++    unsigned int n0_sticky : 1;
+     /* Flags describing the state of the stream */
+     unsigned int is_active : 1; /* The application is actively managing data sending through callbacks */
+     unsigned int fin_requested : 1; /* Application has requested Fin of sending stream */
+@@ -1424,10 +1426,12 @@
      uint64_t application_error;
      uint64_t local_error;
      char const * local_error_reason;
@@ -229,6 +264,28 @@
              NULL, NULL, NULL);
  #if 0
          picoquic_register_verify_certificate_fn(picoquic_openssl_get_certificate_verifier,
+--- a/quicctx.c
++++ b/quicctx.c
+@@ -2023,6 +2023,8 @@
+     stream = picoquic_first_stream(cnx);
+     while (stream != NULL) {
+         if (stream->affinity_path == path_x) {
++            /* Noq sticky streams wait for the application to choose another path. */
++            if (stream->n0_sticky) stream->n0_blocked = 1;
+             stream->affinity_path = NULL;
+         }
+         stream = picoquic_next_stream(stream);
+--- a/streams.c
++++ b/streams.c
+@@ -1055,7 +1055,7 @@
+                 continue;
+             }
+
+-            has_data = picoquic_find_ready_stream_has_data(cnx, stream);
++            has_data = !stream->n0_blocked && picoquic_find_ready_stream_has_data(cnx, stream);
+
+             /* implement affinity scheduling. TODO: get this out of the search loop. */
+             if (has_data && path_x != NULL) {
 --- a/tls_api.c
 +++ b/tls_api.c
 @@ -1048,10 +1048,10 @@

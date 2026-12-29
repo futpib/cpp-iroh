@@ -57,6 +57,8 @@ picoquic_quic_t* create_quic(picoquic_stream_data_cb_fn callback, void* arg) {
 
 struct Flow {
     std::string received;
+    StreamAffinity affinity;
+    uint8_t priority = PICOQUIC_DEFAULT_STREAM_PRIORITY;
     bool fin = false;
     bool finished = false;
     bool cancelled = false;
@@ -110,6 +112,21 @@ struct State {
     }
 
     bool local(uint64_t id) const { return (id & 1) != client; }
+
+    picoquic_stream_head_t* sending_stream(uint64_t id) const {
+        check();
+        if ((id & 2) && !local(id)) throw Error("receive-only stream");
+        auto stream = picoquic_find_stream(conn, id);
+        if (!stream || stream->reset_requested) throw Error("stream is closed");
+        return stream;
+    }
+
+    void check_path(uint64_t id) const {
+        check();
+        int i = picoquic_find_path_by_unique_id(conn, id);
+        if (i < 0 || conn->path[i]->path_is_demoted || conn->path[i]->is_abandon_requested ||
+            !conn->path[i]->first_tuple->challenge_verified) throw Error("unknown or unvalidated path");
+    }
 
     void retire(uint64_t id, Flow& f) {
         if (!f.accepted) return;
@@ -1179,6 +1196,28 @@ std::vector<Path> Connection::paths() const {
     return paths;
 }
 
+void Connection::set_path_policy(PathPolicy policy) {
+    auto& sock = *session_->socket;
+    std::lock_guard guard(sock.mutex);
+    auto& s = *session_->state;
+    s.check();
+    s.traversal.policy = policy;
+    s.traversal.preferred.reset();
+    s.traversal.fastest.reset();
+    s.traversal.prefer_direct(picoquic_current_time(), s.relay_index && sock.links[*s.relay_index]->online());
+    sock.wake();
+}
+
+void Connection::prefer_path(uint64_t id) {
+    auto& sock = *session_->socket;
+    std::lock_guard guard(sock.mutex);
+    auto& s = *session_->state;
+    s.check_path(id);
+    s.traversal.preferred = id;
+    s.traversal.prefer_direct(picoquic_current_time(), s.relay_index && sock.links[*s.relay_index]->online());
+    sock.wake();
+}
+
 void Connection::wait_direct() {
     auto& sock = *session_->socket;
     detail::Lock lock(sock.mutex);
@@ -1293,6 +1332,42 @@ Stream::Stream(std::shared_ptr<detail::Session> session, int64_t id)
     : session_(std::move(session)), flow_(session_->state->flows.at(id)), id_(id) {
     flow_->accepted = true;
     session_->state->retire(id, *flow_);
+}
+
+void Stream::set_affinity(StreamAffinity value) {
+    auto& sock = *session_->socket;
+    std::lock_guard guard(sock.mutex);
+    auto& s = *session_->state;
+    auto stream = s.sending_stream(id_);
+    bool sticky = value.mode == StreamAffinity::Mode::sticky;
+    if (sticky) s.check_path(value.path);
+    if (picoquic_set_stream_path_affinity(s.conn, id_, sticky ? value.path : UINT64_MAX))
+        throw Error("cannot set stream affinity");
+    stream->n0_sticky = sticky;
+    stream->n0_blocked = value.mode == StreamAffinity::Mode::block;
+    flow_->affinity = value;
+    picoquic_reinsert_by_wake_time(s.conn->quic, s.conn, picoquic_current_time());
+    sock.wake();
+}
+
+StreamAffinity Stream::affinity() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return flow_->affinity;
+}
+
+void Stream::set_priority(uint8_t value) {
+    auto& sock = *session_->socket;
+    std::lock_guard guard(sock.mutex);
+    auto& s = *session_->state;
+    s.sending_stream(id_);
+    if (picoquic_set_stream_priority(s.conn, id_, value)) throw Error("cannot set stream priority");
+    flow_->priority = value;
+    sock.wake();
+}
+
+uint8_t Stream::priority() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return flow_->priority;
 }
 
 void Stream::write_all(std::string_view data) {

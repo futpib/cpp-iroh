@@ -13,6 +13,16 @@ static void check_transfer(iroh::Connection& c, std::optional<iroh::Path> before
     if (!std::getenv("IROH_TEST_UPGRADE")) return;
     bool lost = std::getenv("IROH_TEST_LOSS");
     bool blocked = std::getenv("IROH_TEST_BLOCKED");
+    if (std::getenv("IROH_TEST_AFFINITY")) {
+        bool request = false, response = false;
+        for (auto& path : c.paths()) {
+            if (path.is_relay() && path.bytes_sent >= 1048576) request = true;
+            if (!path.is_relay() && path.bytes_received >= 1048576) response = true;
+        }
+        check(request && response);
+        std::cerr << "Request pinned to backup relay, response via direct UDP\n";
+        return;
+    }
     for (auto& path : c.paths()) {
         if (lost || blocked) {
             if (path.is_relay() && path.bytes_sent >= 700000 && path.bytes_received >= 700000) {
@@ -307,6 +317,13 @@ int main(int argc, char** argv) {
             std::string data;
             for (unsigned i = 0; i < 1048576; ++i) data += char(i);
             auto bi = c.open_bi();
+            if (std::getenv("IROH_TEST_AFFINITY")) {
+                bi.set_affinity(iroh::StreamAffinity::block());
+                bi.set_priority(4);
+                for (auto& path : c.paths())
+                    if (path.is_relay()) bi.set_affinity(iroh::StreamAffinity::sticky(path.id));
+                check(bi.affinity().mode == iroh::StreamAffinity::Mode::sticky);
+            }
             bi.write_all(std::string_view(data).substr(0, 1024));
             auto first = std::getenv("IROH_TEST_SPLIT") ? prefix(bi) : std::string{};
             if (std::getenv("IROH_TEST_REMAP")) remap(ep, c);

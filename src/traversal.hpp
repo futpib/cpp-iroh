@@ -18,6 +18,9 @@ struct Traversal {
     void mapping_changed(UdpPort& port, uint64_t now);
     void network_change();
     uint64_t prefer_direct(uint64_t now, bool relay_online);
+    PathPolicy policy = PathPolicy::prefer_direct;
+    std::optional<uint64_t> preferred;
+    std::optional<uint64_t> fastest;
     int open(const Address& peer, UdpPort* source = nullptr);
 
     struct Candidate {

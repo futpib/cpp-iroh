@@ -29,13 +29,14 @@ build/%: tests/%.cpp build/libiroh.a
 build/retirement: tests/retirement.c build/libiroh.a
 	$(FTLC) -Wall -Wextra -Werror $(INCLUDES) -include src/dependency-warnings.h $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement
+check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths
 	./build/unit
 	./build/concurrency
 	./build/sessions
 	./build/streams
 	./build/lifecycle
 	./build/retirement
+	./build/paths
 
 reference:
 	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
