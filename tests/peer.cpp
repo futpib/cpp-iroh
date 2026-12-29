@@ -432,7 +432,7 @@ int main(int argc, char** argv) {
             check(ep.addr().addresses.empty() != upgrade);
         }
         if (std::getenv("IROH_TEST_SESSIONS")) ep.set_accept_0rtt(true);
-        if (std::getenv("IROH_TEST_RETRY")) ep.set_require_retry(true);
+        if (std::getenv("IROH_TEST_RETRY")) ep.set_incoming_policy({iroh::IncomingAction::retry});
         bool multi = argv[1] == "multi"sv;
         if (multi || serve) ep.listen({std::string(alpn)}, argc == 5 ?
             std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt);
@@ -482,6 +482,7 @@ int main(int argc, char** argv) {
         }();
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
+        if (serve && std::getenv("IROH_TEST_RETRY")) check(ep.metrics().incoming_retried > 0);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
         if (std::getenv("IROH_TEST_CREDIT")) {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));

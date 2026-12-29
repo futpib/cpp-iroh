@@ -47,7 +47,9 @@ int main() {
     auto ab = std::async(std::launch::async, bridge, x, y);
     auto ba = std::async(std::launch::async, bridge, y, x);
     b.listen({"custom"});
+    b.set_incoming_policy({iroh::IncomingAction::accept, iroh::IncomingAction::reject, iroh::IncomingAction::retry});
     auto c = a.connect(dest, "custom"), d = b.accept();
+    assert(b.metrics().incoming_retried > 0);
     assert(c.remote_id() == b.id() && d.remote_id() == a.id());
     auto path = c.paths().at(0);
     assert(path.is_custom() && !path.is_ip() && !path.is_relay());

@@ -102,6 +102,8 @@ ep.add_hooks(std::move(policy));
 
 Here `trusted` is an `iroh::EndpointId`. The optional `before_connect` callback takes the requested `EndpointAddr` and ALPN. Hooks run in registration order on the calling threads, which can run concurrently. Capture `[weak = ep.weak_handle()]` in an endpoint's own hooks and use `weak.upgrade()` to get an optional endpoint without creating a reference cycle. `clear_hooks()` removes hooks for subsequent calls. Rejection raises `iroh::Rejected` locally. After authentication it also sends the close code and reason to the peer. Outbound connections using an after-handshake hook defer the first request until approval, including on resumption. To require a QUIC Retry on the listener, call `ep.set_require_retry(true)` before advertising.
 
+For transport-specific rules before the handshake, set an `iroh::IncomingPolicy` on the listening endpoint. Its `ip`, `relay` and `custom` fields each take `iroh::IncomingAction::accept`, `retry`, `reject` or `ignore`. Retry asks the sender to repeat its request with a QUIC token. Reject immediately refuses it and ignore sends no response. Set `max_pending` to limit the queue waiting for `accept()` (default 64). Zero pauses new arrivals. Existing connections stay active. The three admission counters in `ep.metrics()` count initial packets, so a single attempt can increment them more than once.
+
 ### Watching an endpoint
 
 ```cpp

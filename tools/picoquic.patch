@@ -144,7 +144,18 @@
                      bytes = picoquic_skip_observed_address_frame(bytes, bytes_max, frame_id64);
 --- a/packet.c
 +++ b/packet.c
-@@ -1984,6 +1984,10 @@
+@@ -168,6 +168,10 @@
+             else if (!has_good_token && (quic->force_check_token || quic->max_half_open_before_retry <= quic->current_number_half_open || is_address_blocked)) {
+                 /* tokens are required before accepting new connections, so ask to queue a retry packet. */
+                 ret = PICOQUIC_ERROR_RETRY_NEEDED;
++            }
++            else if (quic->n0_incoming != NULL &&
++                (ret = quic->n0_incoming(quic, addr_from, has_good_token)) != 0) {
++                /* Apply local admission policy after normal QUIC checks. */
+             }
+             else {
+                 /* All clear */
+@@ -1984,6 +1988,10 @@
              picoquic_path_t* path_x = cnx->path[path_id];
 
 
@@ -155,7 +166,7 @@
              /* Check and report SCONE advice */
              picoquic_scone_report(cnx, path_id);
              if (tuple != NULL) {
-@@ -2166,8 +2170,31 @@
+@@ -2166,8 +2174,31 @@
 
      if (ret == 0 && cnx != NULL) {
          if (ph.ptype == picoquic_packet_1rtt_protected) {
@@ -251,7 +262,15 @@
      picoquic_stream_data_cb_fn default_callback_fn;
      void* default_callback_ctx;
      struct st_picomask_ctx_t* picomask_ctx;
-@@ -796,6 +796,8 @@
+@@ -575,6 +575,7 @@
+     uint64_t stateless_reset_next_time; /* Next time Stateless Reset or VN packet can be sent */
+     uint64_t stateless_reset_min_interval; /* Enforced interval between two stateless reset packets */
+     uint64_t cwin_max; /* max value of cwin per connection */
++    int (*n0_incoming)(picoquic_quic_t*, const struct sockaddr*, int);
+     /* Flags */
+     unsigned int check_token : 1;
+     unsigned int force_check_token : 1;
+@@ -796,6 +797,8 @@
      * Uncontrolled manipulation will lead to errors.
      */
      uint8_t stream_priority;
@@ -260,7 +279,7 @@
      /* Flags describing the state of the stream */
      unsigned int is_active : 1; /* The application is actively managing data sending through callbacks */
      unsigned int fin_requested : 1; /* Application has requested Fin of sending stream */
-@@ -1424,10 +1426,12 @@
+@@ -1424,10 +1427,12 @@
      uint64_t application_error;
      uint64_t local_error;
      char const * local_error_reason;

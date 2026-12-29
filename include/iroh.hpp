@@ -142,6 +142,7 @@ struct EndpointMetrics {
     uint64_t relay_bytes_queued = 0, relay_bytes_received = 0;
     uint64_t custom_bytes_queued = 0, custom_bytes_received = 0;
     uint64_t network_changes = 0;
+    uint64_t incoming_retried = 0, incoming_refused = 0, incoming_ignored = 0;
 };
 
 struct RemoteInfo {
@@ -370,6 +371,15 @@ struct EndpointHooks {
     std::function<std::optional<Rejection>(const Connection&)> after_handshake{};
 };
 
+enum class IncomingAction { accept, retry, reject, ignore };
+
+struct IncomingPolicy {
+    IncomingAction ip = IncomingAction::accept;
+    IncomingAction relay = IncomingAction::accept;
+    IncomingAction custom = IncomingAction::accept;
+    uint32_t max_pending = 64;
+};
+
 struct Pkarr {
     std::string url = "https://dns.iroh.link/pkarr";
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
@@ -456,6 +466,7 @@ public:
     void add_hooks(EndpointHooks hooks);
     void clear_hooks();
     void set_require_retry(bool enabled);
+    void set_incoming_policy(IncomingPolicy policy);
     Connection accept();
     static std::vector<CipherSuite> supported_cipher_suites();
     void set_cipher_suites(const std::vector<CipherSuite>& order);

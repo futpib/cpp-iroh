@@ -27,10 +27,12 @@ static void dynamic(const iroh::RelayConfig& first, const iroh::RelayConfig& sec
     iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
     a.set_relays({first, second});
     a.listen({"live"});
+    a.set_incoming_policy({iroh::IncomingAction::reject, iroh::IncomingAction::retry});
     assert(!b.insert_relay(first));
     b.wait_online();
     auto client = b.connect(a.addr(), "live");
     auto server = a.accept();
+    assert(a.metrics().incoming_retried > 0);
     auto tx = client.open_bi();
     tx.write_all("one");
     auto rx = server.accept_bi();

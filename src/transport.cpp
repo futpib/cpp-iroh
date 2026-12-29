@@ -306,6 +306,7 @@ struct Socket {
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
     Hooks hooks;
+    IncomingPolicy admission;
     std::optional<DiscoveryConfig> directory;
     std::optional<std::string> user_data;
     std::unique_ptr<Publisher> publisher;
@@ -328,6 +329,7 @@ struct Socket {
         configure_tls(q, identity);
         picoquic_enforce_client_only(q, 1);
         picoquic_set_alpn_select_fn_v2(q, select_protocol);
+        q->n0_incoming = incoming;
         picoquic_set_cnx_deleted_callback(q, deleted, this);
         picoquic_set_default_pmtud_policy(q, picoquic_pmtud_blocked);
         configure_transport(TransportConfig{});
@@ -510,6 +512,25 @@ struct Socket {
         return s;
     }
 
+    static int incoming(picoquic_quic_t* q, const sockaddr* source, int validated) {
+        auto& self = *static_cast<Socket*>(picoquic_get_default_callback_context(q));
+        const auto& policy = self.admission;
+        auto action = relay_address(source) ? policy.relay : custom_address(source) ? policy.custom : policy.ip;
+        if (action == IncomingAction::ignore) {
+            ++self.metrics.incoming_ignored;
+            return PICOQUIC_ERROR_DETECTED;
+        }
+        if (action == IncomingAction::reject || self.pending.size() >= policy.max_pending) {
+            ++self.metrics.incoming_refused;
+            return PICOQUIC_ERROR_SERVER_BUSY;
+        }
+        if (action == IncomingAction::retry && !validated) {
+            ++self.metrics.incoming_retried;
+            return PICOQUIC_ERROR_RETRY_NEEDED;
+        }
+        return 0;
+    }
+
     static size_t select_protocol(picoquic_quic_t* q, picoquic_iovec_t* list, size_t count) {
         auto& self = *static_cast<Socket*>(picoquic_get_default_callback_context(q));
         auto c = picoquic_get_cnx_in_progress(q);
@@ -530,7 +551,7 @@ struct Socket {
     void announce(const std::shared_ptr<State>& s) {
         if (closing || s->client || s->announced) return;
         s->announced = true;
-        if (pending.size() >= 64) {
+        if (pending.size() >= admission.max_pending) {
             if (s->conn && !s->closed) picoquic_close(s->conn, 1);
             return;
         }
@@ -1626,6 +1647,14 @@ void Endpoint::set_require_retry(bool enabled) {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
     picoquic_set_cookie_mode(socket_->engine.get(), enabled ? 1 : 0);
+}
+
+void Endpoint::set_incoming_policy(IncomingPolicy policy) {
+    for (auto action : {policy.ip, policy.relay, policy.custom})
+        if (action < IncomingAction::accept || action > IncomingAction::ignore) throw Error("invalid admission action");
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    socket_->admission = policy;
 }
 
 Connection Endpoint::accept(std::string_view alpn, std::optional<EndpointId> peer) {

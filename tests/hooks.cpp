@@ -11,7 +11,50 @@ template<class F> void rejected(F f, uint64_t code) {
     throw std::runtime_error("expected rejection");
 }
 
+static void admission() {
+    using iroh::IncomingAction;
+    iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
+    b.listen({"policy"});
+    auto refuse = [&] {
+        try { a.connect(b.addr(), "policy"); }
+        catch (const iroh::Timeout&) { throw; }
+        catch (const iroh::Error&) { return; }
+        throw std::runtime_error("expected refusal");
+    };
+    a.set_timeout(400);
+    b.set_incoming_policy({IncomingAction::ignore});
+    try { a.connect(b.addr(), "policy"); throw std::runtime_error("expected silent drop"); }
+    catch (const iroh::Timeout&) {}
+    assert(b.metrics().incoming_ignored && !b.metrics().udp_bytes_sent);
+    b.set_incoming_policy({IncomingAction::reject});
+    refuse();
+    assert(!b.metrics().incoming && b.metrics().incoming_refused);
+    b.set_incoming_policy({IncomingAction::retry});
+    a.set_timeout(3000);
+    auto client = a.connect(b.addr(), "policy");
+    auto server = b.accept();
+    assert(b.metrics().incoming_retried > 0 && b.metrics().incoming == 1);
+    auto tx = client.open_bi();
+    tx.write_all("start");
+    auto rx = server.accept_bi();
+    assert(rx.read(5) == "start");
+    b.set_incoming_policy({IncomingAction::accept, IncomingAction::accept, IncomingAction::accept, 0});
+    refuse();
+    tx.write_all("end");
+    tx.finish();
+    assert(rx.read_to_end(3) == "end");
+    client.send_datagram("active");
+    assert(server.read_datagram() == "active");
+    client.close();
+    server.wait_closed();
+    b.set_incoming_policy({});
+    auto next = a.connect(b.addr(), "policy"), other = b.accept();
+    next.close();
+    other.wait_closed();
+}
+
 int main() {
+    admission();
     iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
     b.listen({"guarded"});
     std::string order;
