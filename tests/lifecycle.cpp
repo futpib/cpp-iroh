@@ -16,7 +16,47 @@ template<class F> void closed(F f) {
     throw std::runtime_error("operation succeeded after close");
 }
 
+static void observers() {
+    std::shared_future<void> stopped;
+    auto weak = [&] {
+        iroh::Endpoint ep({"127.0.0.1", 0});
+        auto handle = ep.weak_handle();
+        assert(handle.upgrade()->id() == ep.id());
+        stopped = ep.closed();
+        ep.add_hooks({[handle](const iroh::EndpointAddr&, std::string_view) -> std::optional<iroh::Rejection> {
+            assert(handle.upgrade());
+            return std::nullopt;
+        }});
+        assert(stopped.wait_for(1ms) == std::future_status::timeout);
+        return handle;
+    }();
+    assert(!weak.upgrade());
+    assert(stopped.wait_for(1s) == std::future_status::ready);
+    stopped.get();
+    iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
+    b.listen({"test"});
+    std::shared_future<iroh::CloseInfo> closed;
+    auto connection = [&] {
+        auto c = a.connect(b.addr(), "test");
+        auto handle = c.weak_handle();
+        assert(handle.upgrade()->id() == c.id());
+        closed = handle.closed().value();
+        auto peer = b.accept();
+        c.send_datagram("ok");
+        assert(peer.read_datagram() == "ok");
+        assert(closed.wait_for(1ms) == std::future_status::timeout);
+        return handle;
+    }();
+    assert(!connection.upgrade() && !connection.closed());
+    assert(closed.wait_for(1s) == std::future_status::ready);
+    assert(closed.get().code == 0 && closed.get().stats.datagrams_queued == 1);
+    b.set_timeout(5);
+    try { b.wait_closed(); throw std::runtime_error("expected timeout"); }
+    catch (const iroh::Timeout&) {}
+}
+
 int main() {
+    observers();
     iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
     auto local = a.local_addr();
     auto v6 = a.bind_addr({"::1", 0});
@@ -51,6 +91,9 @@ int main() {
 
     constexpr auto reason = "service\0shutdown"sv;
     auto copy = a;
+    auto endpoint_signal = a.closed();
+    auto remote_signal = c.closed();
+    auto local_signal = *d.weak_handle().closed();
     auto start = std::chrono::steady_clock::now();
     std::thread shutdown([&] { copy.close(71, reason); });
     a.close(71, reason);
@@ -63,8 +106,13 @@ int main() {
     close(silent);
     assert(std::chrono::steady_clock::now() - start < 5s);
     assert(a.is_closed() && copy.is_closed() && !b.is_closed());
+    assert(endpoint_signal.wait_for(0ms) == std::future_status::ready);
+    a.wait_closed();
     c.wait_closed();
     f.wait_closed();
+    assert(remote_signal.get().code == 71 && remote_signal.get().reason == reason);
+    assert(local_signal.get().code == 71 && local_signal.get().reason == reason);
+    assert(d.closed().get().code == 71 && f.closed().get().reason == reason);
     for (auto& conn : {c, d, e, f}) {
         assert(conn.is_closed() && conn.close_code() == 71 && conn.close_reason() == reason);
     }

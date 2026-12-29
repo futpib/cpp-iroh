@@ -271,6 +271,15 @@ private:
     int64_t id_;
 };
 
+struct CloseInfo {
+    uint64_t code;
+    std::string reason;
+    ConnectionStats stats;
+};
+
+class WeakConnectionHandle;
+class WeakEndpointHandle;
+
 class Connection {
 public:
     uint64_t id() const;
@@ -303,6 +312,8 @@ public:
     std::string read_datagram();
     std::vector<std::string> read_many_datagrams(size_t max_count);
     void wait_closed();
+    std::shared_future<CloseInfo> closed() const;
+    WeakConnectionHandle weak_handle() const;
     bool is_closed() const;
     uint64_t close_code() const;
     std::string close_reason() const;
@@ -319,8 +330,20 @@ public:
 
 private:
     friend class Endpoint;
+    friend class WeakConnectionHandle;
     explicit Connection(std::shared_ptr<detail::Session> session);
     std::shared_ptr<detail::Session> session_;
+};
+
+class WeakConnectionHandle {
+public:
+    std::optional<Connection> upgrade() const;
+    std::optional<std::shared_future<CloseInfo>> closed() const;
+
+private:
+    friend class Connection;
+    explicit WeakConnectionHandle(const std::shared_ptr<detail::Session>& session) : session_(session) {}
+    std::weak_ptr<detail::Session> session_;
 };
 
 struct Rejection {
@@ -394,6 +417,9 @@ public:
     EventStream watch(size_t capacity = 256) const;
     void set_timeout(uint32_t milliseconds);
     void close(uint64_t code = 0, std::string_view reason = {});
+    std::shared_future<void> closed() const;
+    WeakEndpointHandle weak_handle() const;
+    void wait_closed() const;
     bool is_closed() const;
     // Select a specific HTTPS home relay for both accepting and dialing.
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
@@ -445,10 +471,21 @@ public:
     std::future<void> close_async(uint64_t code = 0, std::string reason = {});
 
 private:
+    friend class WeakEndpointHandle;
     explicit Endpoint(std::shared_ptr<detail::Socket> socket);
     Connection dial(const EndpointAddr& remote, std::string_view alpn,
                     std::optional<std::string_view> request, bool& queued, const ConnectOptions& options = {});
     std::shared_ptr<detail::Socket> socket_;
+};
+
+class WeakEndpointHandle {
+public:
+    std::optional<Endpoint> upgrade() const;
+
+private:
+    friend class Endpoint;
+    explicit WeakEndpointHandle(const std::shared_ptr<detail::Socket>& socket) : socket_(socket) {}
+    std::weak_ptr<detail::Socket> socket_;
 };
 
 struct RouterStats {

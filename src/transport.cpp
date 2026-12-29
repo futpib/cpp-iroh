@@ -76,12 +76,18 @@ struct Flow {
     size_t available() const { return received.size() - offset; }
 };
 
+template<class T> struct CloseSignal {
+    std::promise<T> promise;
+    std::shared_future<T> future = promise.get_future().share();
+};
+
 struct State {
     picoquic_cnx_t* conn = nullptr;
     TransportConfig limits;
     uint64_t serial = 0;
     ConnectionStats counters;
     bool reported_closed = false;
+    std::optional<CloseSignal<CloseInfo>> ending;
     Auth auth;
     Traversal traversal;
     std::string relay;
@@ -272,6 +278,7 @@ struct Socket {
     std::condition_variable changed;
     std::thread worker;
     bool closing = false;
+    CloseSignal<void> ending;
     bool stopping = false;
     std::string failure;
     uint32_t timeout = 10000;
@@ -397,6 +404,7 @@ struct Socket {
         if (!worker.joinable()) return;
         {
             std::lock_guard guard(mutex);
+            begin_close();
             stopping = true;
             wake();
         }
@@ -404,12 +412,18 @@ struct Socket {
         for (auto& [id, port] : transports) port->close();
     }
 
+    void begin_close() {
+        if (closing) return;
+        closing = true;
+        ending.promise.set_value();
+    }
+
     void close(uint64_t code, std::string_view reason) {
         validate_close(code, reason);
         std::lock_guard shutdown(shutdown_mutex);
         if (!worker.joinable()) return;
         Lock lock(mutex);
-        closing = true;
+        begin_close();
         picoquic_enforce_client_only(engine.get(), 1);
         pending.clear();
         for (auto& [c, s] : sessions) {
@@ -527,6 +541,7 @@ struct Socket {
         if (!s.ready || s.reported_closed) return;
         s.reported_closed = true;
         ++metrics.closed;
+        if (s.ending) s.ending->promise.set_value({s.code, s.reason, s.stats()});
         if (observers.readers.empty()) return;
         auto event = s.notification(EventKind::closed);
         event.code = s.code;
@@ -1149,7 +1164,15 @@ struct Socket {
         } catch (const std::exception& e) {
             std::lock_guard guard(mutex);
             failure = e.what();
-            closing = true;
+            begin_close();
+            for (auto& [c, s] : sessions) {
+                if (!s->closed) {
+                    s->closed = true;
+                    s->error = failure;
+                    s->reason = failure;
+                }
+                report_closed(*s);
+            }
             observers.close();
             for (auto& [id, port] : transports) port->close();
             changed.notify_all();
@@ -1266,6 +1289,22 @@ CustomTransport Endpoint::add_custom_transport(CustomAddr local) {
 }
 
 void Endpoint::close(uint64_t code, std::string_view reason) { socket_->close(code, reason); }
+
+std::shared_future<void> Endpoint::closed() const { return socket_->ending.future; }
+
+void Endpoint::wait_closed() const {
+    detail::Lock lock(socket_->mutex);
+    auto timeout = detail::Millis(socket_->timeout);
+    lock.unlock();
+    if (closed().wait_for(timeout) == std::future_status::timeout) throw Timeout("Iroh operation timed out");
+}
+
+WeakEndpointHandle Endpoint::weak_handle() const { return WeakEndpointHandle(socket_); }
+
+std::optional<Endpoint> WeakEndpointHandle::upgrade() const {
+    if (auto socket = socket_.lock()) return Endpoint(std::move(socket));
+    return std::nullopt;
+}
 
 bool Endpoint::is_closed() const {
     std::lock_guard guard(socket_->mutex);
@@ -2069,6 +2108,28 @@ void Connection::wait_closed() {
     detail::Lock lock(sock.mutex);
     auto until = sock.deadline();
     while (!session_->state->closed) sock.wait(lock, until);
+}
+
+std::shared_future<CloseInfo> Connection::closed() const {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    if (!s.ending) {
+        s.ending.emplace();
+        if (s.closed) s.ending->promise.set_value({s.code, s.reason, s.stats()});
+    }
+    return s.ending->future;
+}
+
+WeakConnectionHandle Connection::weak_handle() const { return WeakConnectionHandle(session_); }
+
+std::optional<Connection> WeakConnectionHandle::upgrade() const {
+    if (auto session = session_.lock()) return Connection(std::move(session));
+    return std::nullopt;
+}
+
+std::optional<std::shared_future<CloseInfo>> WeakConnectionHandle::closed() const {
+    if (auto connection = upgrade()) return connection->closed();
+    return std::nullopt;
 }
 
 bool Connection::is_closed() const {

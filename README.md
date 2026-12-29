@@ -91,7 +91,7 @@ policy.after_handshake = [trusted](const iroh::Connection& c) -> std::optional<i
 ep.add_hooks(std::move(policy));
 ```
 
-Here `trusted` is an `iroh::EndpointId`. The optional `before_connect` callback takes the requested `EndpointAddr` and ALPN. Hooks run in registration order on the calling threads, which can run concurrently. Avoid capturing the endpoint by value in its own hooks. `clear_hooks()` removes the hooks for subsequent calls. Rejection raises `iroh::Rejected` locally. After authentication it also sends the close code and reason to the peer. Outbound connections using an after-handshake hook defer the first request until approval, including on resumption. To require a QUIC Retry on the listener, call `ep.set_require_retry(true)` before advertising.
+Here `trusted` is an `iroh::EndpointId`. The optional `before_connect` callback takes the requested `EndpointAddr` and ALPN. Hooks run in registration order on the calling threads, which can run concurrently. Capture `[weak = ep.weak_handle()]` in an endpoint's own hooks and use `weak.upgrade()` to get an optional endpoint without creating a reference cycle. `clear_hooks()` removes hooks for subsequent calls. Rejection raises `iroh::Rejected` locally. After authentication it also sends the close code and reason to the peer. Outbound connections using an after-handshake hook defer the first request until approval, including on resumption. To require a QUIC Retry on the listener, call `ep.set_require_retry(true)` before advertising.
 
 ### Watching an endpoint
 
@@ -120,6 +120,8 @@ Use `ep.transport_config()` to read the current `iroh::TransportConfig`. Change 
 Use `stream.reset(code)` to abort a send and `stream.stop(code)` to cancel a receive. A peer reset raises `iroh::StreamReset` on reads. A peer stop raises `iroh::StreamStopped` on writes or when waiting for delivery. Both expose the peer's `code`. Use `connection.close(code, reason)` for an application close. Codes are unsigned 62-bit integers and the local close reason can contain up to 1024 bytes. After `wait_closed()`, inspect `close_code()` and `close_reason()`.
 
 Call `ep.close(code, reason)` to stop accepting, interrupt pending dials and blocked reads, and close all connections on a shared endpoint. It waits up to three seconds for QUIC to drain, or less if the endpoint timeout is shorter, then releases its UDP sockets and shuts down relay workers. Network operations on closed handles throw `iroh::Closed`. Check `ep.is_closed()` from other threads. Dropping the last handle without calling `close` skips the drain wait.
+
+`ep.closed()` and `connection.closed()` return shared futures without starting threads or keeping the handles alive. The first signals when shutdown begins, including when the last owner disappears. The second returns `CloseInfo` with the code, reason and statistics at closure. `connection.weak_handle().closed()` returns an empty optional if the connection was already dropped when the call began. Use `wait_closed()` on either object for a blocking wait with the endpoint timeout.
 
 ### Datagram batches
 
