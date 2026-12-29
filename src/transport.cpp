@@ -172,6 +172,8 @@ struct Socket {
     Identity identity;
     Tickets tickets;
     Bindings sockets;
+    NetworkMonitor monitor;
+    uint64_t refresh_at = 0;
     UdpPort* receiving = nullptr;
     NetAddr relay_local{{"fd69:726f:6800::", 1}};
     Fd wake_read, wake_write;
@@ -270,6 +272,7 @@ struct Socket {
         engine.reset();
         tickets.clear();
         for (auto& port : sockets.ports) port->fd.reset();
+        monitor.fd.reset();
         auto retired = std::move(links);
         lock.unlock();
     }
@@ -682,7 +685,7 @@ struct Socket {
     }
 
     void run() {
-        std::vector<pollfd> fds{{wake_read.value, POLLIN, 0}};
+        std::vector<pollfd> fds{{wake_read.value, POLLIN, 0}, {-1, POLLIN, 0}};
         try {
             for (;;) {
                 Lock lock(mutex);
@@ -691,6 +694,12 @@ struct Socket {
                 uint64_t next_probe = UINT64_MAX;
                 if (!stopping) receive();
                 if (!stopping && !closing) {
+                    if ((fds[1].revents & (POLLIN | POLLERR | POLLHUP)) && monitor.changed() && !refresh_at)
+                        refresh_at = picoquic_current_time() + 100000;
+                    if (refresh_at) {
+                        if (picoquic_current_time() >= refresh_at) network_change();
+                        else next_probe = refresh_at;
+                    }
                     for (auto& link : links) {
                         if (auto q = link->discovery()) {
                             auto port = sockets.find(q->family());
@@ -726,8 +735,9 @@ struct Socket {
                 }
                 changed.notify_all();
                 if (stopping) return;
-                while (fds.size() <= sockets.ports.size())
-                    fds.push_back({sockets.ports[fds.size() - 1]->fd.value, POLLIN, 0});
+                fds[1].fd = monitor.fd.value;
+                while (fds.size() < sockets.ports.size() + 2)
+                    fds.push_back({sockets.ports[fds.size() - 2]->fd.value, POLLIN, 0});
                 auto t = picoquic_current_time();
                 auto delay = picoquic_get_next_wake_delay(engine.get(), t, 1000000);
                 if (next_probe < t + uint64_t(delay)) delay = next_probe > t ? int64_t(next_probe - t) : 0;
@@ -738,6 +748,16 @@ struct Socket {
             std::lock_guard guard(mutex);
             failure = e.what();
             changed.notify_all();
+        }
+    }
+
+    void network_change() {
+        refresh_at = 0;
+        for (auto& [c, s] : sessions)
+            if (s->ready && !s->closed) s->traversal.network_change();
+        for (auto& link : links) {
+            link->probe();
+            if (auto q = link->discovery()) q->refresh();
         }
     }
 };
@@ -845,15 +865,15 @@ std::optional<Address> Endpoint::observed_addr() const {
     return socket_->observed();
 }
 
+bool Endpoint::network_monitoring() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->monitor.fd.value >= 0;
+}
+
 void Endpoint::network_change() {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
-    for (auto& [c, s] : socket_->sessions)
-        if (s->ready && !s->closed) s->traversal.network_change();
-    for (auto& link : socket_->links) {
-        link->probe();
-        if (auto q = link->discovery()) q->refresh();
-    }
+    socket_->network_change();
     socket_->wake();
 }
 

@@ -78,7 +78,8 @@ static void remap(iroh::Endpoint& ep, iroh::Connection& c) {
     std::cout << "remap " << initial->port << std::endl;
     uint16_t port;
     if (!(std::cin >> port) || port == initial->port) throw iroh::Error("missing new NAT port");
-    ep.network_change();
+    if (std::getenv("IROH_TEST_MONITOR")) check(ep.network_monitoring());
+    else ep.network_change();
     for (int i = 0; i < 600; ++i) {
         auto current = ep.observed_addr();
         if (current && current->ip == initial->ip && current->port == port) {

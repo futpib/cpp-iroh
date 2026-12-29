@@ -153,12 +153,14 @@ def exchange(a, b, env, server, client):
 zones = itertools.count(100)
 
 
-def remap(a, b, env, server, client=CPP, move_server=False):
+def remap(a, b, env, server, client=CPP, move_server=False, automatic=False):
     who = "server" if move_server else "client"
     print(f"Changing the {who} UDP mapping during a stream from {client} to {server}", flush=True)
     server_env = dict(env, IROH_TEST_WAN=a[3], IROH_TEST_REMOTE_WAN=b[3], IROH_TEST_SPLIT="1")
     client_env = dict(env, IROH_TEST_WAN=b[3], IROH_TEST_REMOTE_WAN=a[3], IROH_TEST_SPLIT="1")
     (server_env if move_server else client_env)["IROH_TEST_REMAP"] = "1"
+    if automatic:
+        (server_env if move_server else client_env)["IROH_TEST_MONITOR"] = "1"
     net = a if move_server else b
     with start(command(a, server, "serve"), server_env, interactive=True) as listener:
         identity, _, ticket = line(listener).decode().split()
@@ -190,10 +192,17 @@ table ip remap {{
 }}
 """)
             try:
+                if automatic:
+                    # A real address event on the isolated leaf, independent of
+                    # the UDP rewrite on its separate NAT router.
+                    run(*net[0], "ip", "addr", "add", "203.0.113.66/32", "dev", "lo")
                 moving.stdin.write(f"{port}\n".encode())
                 assert dialer.wait(timeout=20) == 0 and listener.wait(timeout=10) == 0
-                print("Relearned mapping, verified new direct path and same-stream binary echo OK", flush=True)
+                trigger = "automatic" if automatic else "manual"
+                print(f"Relearned mapping ({trigger}), verified new direct path and same-stream binary echo OK", flush=True)
             finally:
+                if automatic:
+                    run(*net[0], "ip", "addr", "del", "203.0.113.66/32", "dev", "lo")
                 run(*net[2], "nft", "delete", "table", "ip", "remap")
 
 
@@ -266,6 +275,8 @@ def main():
         remap(a, b, env, CPP)
         remap(a, b, env, RUST)
         remap(a, b, env, CPP, RUST, move_server=True)
+        remap(a, b, env, RUST, automatic=True)
+        remap(a, b, env, CPP, RUST, move_server=True, automatic=True)
         restore(a, b, env, CPP)
         restore(a, b, env, RUST)
         disrupt(a, b, env, RUST, CPP, 0)

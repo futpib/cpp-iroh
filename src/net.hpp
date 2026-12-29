@@ -28,6 +28,43 @@ struct Fd {
     }
 };
 
+// Subscribe only to kernel changes. FTLC's Linux headers omit sockaddr_nl
+// and the RTMGRP_* constants, so use the fixed Linux netlink ABI here.
+struct NetworkMonitor {
+    struct Address {
+        uint16_t family, pad;
+        uint32_t pid, groups;
+    };
+    static constexpr uint32_t link = 1, v4_addr = 0x10, v4_route = 0x40,
+                              v6_addr = 0x100, v6_route = 0x400;
+    Fd fd;
+
+    NetworkMonitor() {
+        fd.value = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        Address addr{AF_NETLINK, 0, 0, link | v4_addr | v4_route | v6_addr | v6_route};
+        if (fd.value >= 0 && bind(fd.value, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
+            fd.reset();
+    }
+
+    bool changed() {
+        bool update = false;
+        for (int i = 0; fd.value >= 0 && i < 64; ++i) {
+            Address from{};
+            socklen_t len = sizeof(from);
+            char byte;
+            auto n = recvfrom(fd.value, &byte, 1, MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &len);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                if (errno == ENOBUFS) return true;
+                if (errno != EAGAIN) fd.reset();
+                break;
+            }
+            if (len == sizeof(from) && !from.pid) update = true;
+        }
+        return update;
+    }
+};
+
 struct NetAddr {
     sockaddr_storage storage{};
     socklen_t len = sizeof(storage);
