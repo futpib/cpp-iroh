@@ -6,6 +6,7 @@ import statistics
 from types import SimpleNamespace
 
 import bench
+import measurements
 from nat import isolated, run
 
 
@@ -25,6 +26,7 @@ def main():
     print("10 ms one-way delay, 1 ms jitter, 0.25% packet loss, three 4 MiB echoes per seed", flush=True)
     print("Seeds", *seeds, flush=True)
     print(" #  Client  Server  Median echo (ms)  Median payload (MiB/s)  Total drops", flush=True)
+    rows = []
     for index, (client, server) in enumerate([(cpp, cpp), (cpp, rust), (rust, cpp), (rust, rust)], 1):
         latencies, rates, total = [], [], 0
         for seed in seeds:
@@ -42,7 +44,9 @@ def main():
         latency, rate = statistics.median(latencies), statistics.median(rates)
         c = "C++" if client == cpp else "Rust"
         s = "C++" if server == cpp else "Rust"
+        rows.append(dict(client=c, server=s, echo_us=latency, mib_s=rate, drops=total))
         print(f"{index:2}  {c:<6}  {s:<6}  {latency / 1000:16.1f}  {rate:22.1f}  {total:11}", flush=True)
+    measurements.save(dict(vars(args), seeds=seeds, rows=rows))
 
 
 if __name__ == "__main__":

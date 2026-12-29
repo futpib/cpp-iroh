@@ -113,7 +113,7 @@ table ip test {{
 
 def command(network, binary, mode, *args):
     prefix, ip, _, _ = network
-    return [*prefix, binary, mode, ALPN, ip if binary == CPP else ip + ":0", *args]
+    return [*prefix, binary, mode, ALPN, ip + ":0" if binary == RUST else ip, *args]
 
 
 def line(proc):
@@ -162,7 +162,9 @@ def exchange(a, b, env, server, client):
         assert listener.returncode == 0
         local, remote = result.stdout.splitlines()
         assert remote == "peer " + identity and out.strip() == "peer " + local.split()[0]
-        print(f"Two-NAT binary echo OK in {time.monotonic() - start_time:.2f}s", flush=True)
+        elapsed = time.monotonic() - start_time
+        print(f"Two-NAT binary echo OK in {elapsed:.2f}s", flush=True)
+        return elapsed
 
 
 zones = itertools.count(100)
@@ -251,7 +253,7 @@ def disrupt(a, b, env, server, client, quota):
     with block(a, b, quota):
         test = "IROH_TEST_LOSS" if quota else "IROH_TEST_BLOCKED"
         print(f"Blocking direct UDP after {quota} KiB", flush=True)
-        exchange(a, b, dict(env, **{test: "1"}), server, client)
+        return exchange(a, b, dict(env, **{test: "1"}), server, client)
 
 
 def restore(a, b, env, server):
@@ -272,7 +274,8 @@ def restore(a, b, env, server):
             print("Direct to relay to direct on one stream OK", flush=True)
 
 
-def main():
+@contextmanager
+def topology():
     isolated()
     run(CPP, "interfaces", "127.0.0.1", timeout=15)
     with ExitStack() as stack:
@@ -286,6 +289,11 @@ def main():
         assert url.startswith(f"https://{RELAY}:")
         env = dict(os.environ, IROH_TEST_RELAY=url, IROH_TEST_CA=ca, IROH_TEST_UPGRADE="1",
                    IROH_TEST_QAD_PORT=Path(ca + ".port").read_text())
+        yield a, b, env
+
+
+def main():
+    with topology() as (a, b, env):
         exchange(a, b, env, CPP, CPP)
         exchange(a, b, env, RUST, CPP)
         exchange(a, b, env, CPP, RUST)

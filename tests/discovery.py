@@ -10,6 +10,7 @@ import subprocess as sp
 import tempfile
 import threading
 
+from interop import BIN_DIR, RUST
 from proxy import tunnel
 from relays import process, read
 
@@ -58,7 +59,7 @@ def dns(zid):
         resolver.bind(("127.0.0.1", 0))
         resolver.settimeout(4)
         for mode in ["good", "info", "truncated"]:
-            with sp.Popen(["build/discovery", "dns", str(resolver.getsockname()[1]), mode],
+            with sp.Popen([BIN_DIR / "discovery", "dns", str(resolver.getsockname()[1]), mode],
                           stdout=sp.PIPE) as proc:
                 port = int(proc.stdout.readline())
                 msg, peer = resolver.recvfrom(2048)
@@ -79,9 +80,8 @@ def dns(zid):
 
 
 def main():
-    rust = os.environ.get("IROH_REFERENCE", "tests/reference/target/debug/iroh-reference")
-    cpp_defaults = sp.check_output(["build/discovery", "defaults"], text=True).splitlines()
-    rust_defaults = sp.check_output([rust, "defaults"], text=True).splitlines()
+    cpp_defaults = sp.check_output([BIN_DIR / "discovery", "defaults"], text=True).splitlines()
+    rust_defaults = sp.check_output([RUST, "defaults"], text=True).splitlines()
     assert sorted(cpp_defaults) == sorted(rust_defaults), (cpp_defaults, rust_defaults)
     with tempfile.TemporaryDirectory() as tmp:
         packet = Path(tmp, "payload")
@@ -94,24 +94,24 @@ def main():
         tls.load_cert_chain(cert, key)
         with HTTPServer(("127.0.0.1", 0), Directory) as http:
             http.socket = tls.wrap_socket(http.socket, server_side=True)
-            zid, ticket = sp.check_output([rust, "publish", packet], text=True).split()
+            zid, ticket = sp.check_output([RUST, "publish", packet], text=True).split()
             dns(zid)
             http.expected = "/pkarr/" + zid
             http.payload = packet.read_bytes()
             thread = threading.Thread(target=http.serve_forever, daemon=True)
             thread.start()
             try:
-                cmd = ["build/discovery", f"https://localhost:{http.server_port}/pkarr", cert, ticket]
+                cmd = [BIN_DIR / "discovery", f"https://localhost:{http.server_port}/pkarr", cert, ticket]
                 for http.chunked in [False, True]:
                     http.update = None
                     sp.run(cmd, timeout=10, check=True)
                     packet.write_bytes(http.update)
-                    sp.run([rust, "resolve", packet], timeout=10, check=True)
+                    sp.run([RUST, "resolve", packet], timeout=10, check=True)
                 with tunnel(http.server_port) as (port, requests):
                     sp.run(cmd, env=dict(os.environ, IROH_TEST_PROXY=port), timeout=10, check=True)
                     assert len(requests) == 2
                     packet.write_bytes(http.update)
-                    sp.run([rust, "resolve", packet], timeout=10, check=True)
+                    sp.run([RUST, "resolve", packet], timeout=10, check=True)
                 with tunnel(http.server_port, allow=False) as (port, requests):
                     result = sp.run(cmd, env=dict(os.environ, IROH_TEST_PROXY=port), timeout=10,
                                     text=True, capture_output=True)
@@ -139,17 +139,17 @@ def main():
                 assert len(http.updates) >= 3
                 assert http.updates[0][72:] == http.updates[1][72:] != http.updates[-1][72:]
                 packet.write_bytes(http.updates[-1])
-                sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
+                sp.run([RUST, "resolve", packet, ticket], timeout=10, check=True)
                 print("ID-only and stale ticket dials, retry, metadata change and Rust verification OK")
                 relay_ca = packet.with_suffix(".der")
-                with process([rust, "relay", relay_ca]) as relay:
+                with process([RUST, "relay", relay_ca]) as relay:
                     url = read(relay)
                     port = Path(f"{relay_ca}.port").read_text()
                     http.updates.clear()
                     request = [*cmd[:-1], "preset", url, relay_ca, port]
                     ticket = sp.check_output(request, timeout=18, text=True).strip()
                     packet.write_bytes(http.updates[-1])
-                    sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
+                    sp.run([RUST, "resolve", packet, ticket], timeout=10, check=True)
                 print("n0 defaults match Rust, private relay publication and direct upgrade OK")
             finally:
                 http.shutdown()

@@ -6,6 +6,8 @@ import select
 import statistics
 import subprocess as sp
 
+import measurements
+
 
 def run(server, client, args):
     env = dict(os.environ, TOKIO_WORKER_THREADS="2")
@@ -47,11 +49,14 @@ def main():
     rust = os.getenv("IROH_REFERENCE", "build/reference/target/release/iroh-reference")
     print(f"Loopback {args.address}, 50 x 64-byte echoes, {args.rounds} x {args.mib} MiB each way")
     print(" #  Client  Server  Median echo (us)  Median payload (MiB/s)")
+    rows = []
     for index, (client, server) in enumerate([(cpp, cpp), (cpp, rust), (rust, cpp), (rust, rust)], 1):
         latency, rate = run(server, client, args)
         c = "C++" if client == cpp else "Rust"
         s = "C++" if server == cpp else "Rust"
+        rows.append(dict(client=c, server=s, echo_us=latency, mib_s=rate))
         print(f"{index:2}  {c:<6}  {s:<6}  {latency:16.1f}  {rate:22.1f}", flush=True)
+    measurements.save(dict(vars(args), rows=rows))
 
 
 if __name__ == "__main__":

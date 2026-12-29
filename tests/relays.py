@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from interop import RUST
+from interop import BIN_DIR, RUST
 from proxy import tunnel
 
 
@@ -86,7 +86,7 @@ def partial():
         first = stack.enter_context(process([RUST, "relay", ca1], IROH_TEST_RELAY_PUBLIC=url))
         second = stack.enter_context(process([RUST, "relay", ca2]))
         port = urlsplit(read(first)).port
-        app = stack.enter_context(process(["build/relays", url, ca1, read(second), ca2]))
+        app = stack.enter_context(process([BIN_DIR / "relays", url, ca1, read(second), ca2]))
         a = stack.enter_context(bridge(proxy, port))
         stack.enter_context(bridge(proxy, port))
         proxy.close()
@@ -109,7 +109,7 @@ def ipv6():
             relay = stack.enter_context(process([RUST, "relay", ca], IROH_TEST_RELAY_BIND="::1"))
             args.extend([read(relay), ca])
             ports.append(Path(ca + ".port").read_text())
-        sp.run(["build/relays", *args, "ipv6", *ports], timeout=15, check=True)
+        sp.run([BIN_DIR / "relays", *args, "ipv6", *ports], timeout=15, check=True)
         print("IPv6 WebSocket and QAD network report OK", flush=True)
 
 
@@ -120,7 +120,7 @@ def startup(url, ca):
         silent.bind(("127.0.0.1", 0))
         silent.settimeout(5)
         with tunnel(urlsplit(url).port, ready=ready) as (port, requests):
-            cmd = ["build/relays", "startup", url, ca, port, str(silent.getsockname()[1])]
+            cmd = [BIN_DIR / "relays", "startup", url, ca, port, str(silent.getsockname()[1])]
             with process(cmd) as dialer:
                 assert silent.recv(2048)
                 ready.set()
@@ -138,14 +138,14 @@ def main():
         first, second = read(a), read(b)
         startup(first, ca1)
         with tunnel(urlsplit(first).port) as (port, requests):
-            sp.run(["build/relays", "proxy", first, ca1, port], check=True, timeout=15)
+            sp.run([BIN_DIR / "relays", "proxy", first, ca1, port], check=True, timeout=15)
             assert len(requests) == 1
         print("Relay traffic over a local HTTP CONNECT proxy OK", flush=True)
         unused = stack.enter_context(socket.socket())
         unused.bind(("127.0.0.1", 0))
         bad = f"https://127.0.0.1:{unused.getsockname()[1]}/"
         ports = [Path(cert + ".port").read_text() for cert in (ca1, ca2)]
-        app = stack.enter_context(process(["build/relays", first, ca1, second, ca2, bad, *ports]))
+        app = stack.enter_context(process([BIN_DIR / "relays", first, ca1, second, ca2, bad, *ports]))
         assert read(app) == "registered"
         advance(a)
         assert read(a) == "down"
@@ -167,7 +167,7 @@ def churn():
     with tempfile.TemporaryDirectory() as folder:
         ca = folder + "/r.der"
         with process([RUST, "relay", ca]) as relay:
-            sp.run(["build/relay_churn", read(relay), ca, "4224"], check=True, timeout=900)
+            sp.run([BIN_DIR / "relay_churn", read(relay), ca, "4224"], check=True, timeout=900)
 
 
 if __name__ == "__main__":

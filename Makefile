@@ -5,6 +5,9 @@ INCLUDES = -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23
 OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o build/async.o build/router.o build/monitor.o build/custom.o build/interfaces.o
+C_TESTS = retirement reordering
+NATIVE_TESTS = unit concurrency sessions streams lifecycle $(C_TESTS) paths async hooks monitor custom config
+PEERS = peer relays discovery
 
 .PHONY: all check check-consumer test reference install clean FORCE
 all: build/libiroh.a build/echo
@@ -14,8 +17,11 @@ build/.compiler: FORCE
 	@"$(FTLC)" --version > $@.tmp
 	@if cmp -s $@ $@.tmp; then rm $@.tmp; else mv $@.tmp $@; fi
 
-build/.deps: build/.compiler tools/deps.sh tools/compile.sh tools/picoquic.patch tools/picotls.patch src/mbed_config.h src/dependency-warnings.h
-	FTLC="$(FTLC)" bash tools/deps.sh
+build/NOTICES: tools/sources.sh tools/picoquic.patch tools/picotls.patch
+	bash tools/sources.sh
+
+build/.deps: build/.compiler build/NOTICES tools/deps.sh tools/compile.sh src/mbed_config.h src/dependency-warnings.h
+	FTLC="$(FTLC)" bash tools/deps.sh ftlc
 	touch $@
 
 build/%.o: src/%.cpp include/iroh.hpp src/tls.hpp src/relay.hpp src/relay_link.hpp src/discovery.hpp src/net.hpp src/traversal.hpp src/qad.hpp src/monitor.hpp src/custom.hpp build/.deps
@@ -31,31 +37,19 @@ build/echo: examples/echo.cpp build/libiroh.a
 build/%: tests/%.cpp build/libiroh.a
 	$(FTLC) $(FLAGS) -Iinclude $< -Lbuild -liroh -o $@
 
-build/retirement build/reordering: build/%: tests/%.c build/libiroh.a
+$(addprefix build/,$(C_TESTS)): build/%: tests/%.c build/libiroh.a
 	$(FTLC) -Wall -Wextra -Werror $(INCLUDES) -include src/dependency-warnings.h $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/reordering build/paths build/async build/hooks build/monitor build/custom build/config
-	./build/unit
-	./build/concurrency
-	./build/sessions
-	./build/streams
-	./build/lifecycle
-	./build/retirement
-	./build/reordering
-	./build/paths
-	./build/async
-	./build/hooks
-	./build/monitor
-	./build/custom
-	./build/config
+check: $(addprefix build/,$(NATIVE_TESTS))
+	@set -e; for test in $^; do ./$$test; done
 
 reference:
-	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml
+	CARGO_PROFILE_DEV_DEBUG=0 cargo build --locked --manifest-path tests/reference/Cargo.toml --target-dir tests/reference/target
 
 check-consumer: build/echo
 	FTLC="$(FTLC)" python3 tests/consumer.py
 
-test: check check-consumer build/peer build/relays build/discovery reference
+test: check check-consumer $(addprefix build/,$(PEERS)) reference
 	python3 -B tests/relays.py
 	python3 tests/interop.py
 	python3 -B tests/discovery.py
@@ -73,27 +67,50 @@ clean:
 	rm -rf build tests/reference/target
 
 CHECKOUT = build/reference/target/debug/iroh-reference
+RELEASE = build/reference/target/release/iroh-reference
 .PHONY: test-checkout reference-checkout test-nat test-churn
 reference-checkout:
 	bash tests/checkout.sh
 
-test-checkout: check build/peer build/relays build/discovery reference-checkout
-	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py
-	IROH_REFERENCE=$(CHECKOUT) python3 tests/interop.py
-	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/discovery.py
+test-checkout: check $(addprefix build/,$(PEERS)) reference-checkout
+	IROH_REFERENCE="$(CHECKOUT)" python3 -B tests/relays.py
+	IROH_REFERENCE="$(CHECKOUT)" python3 tests/interop.py
+	IROH_REFERENCE="$(CHECKOUT)" python3 -B tests/discovery.py
 
 test-nat: build/peer reference-checkout
-	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/nat.py
+	IROH_REFERENCE="$(CHECKOUT)" python3 -B tests/nat.py
 
 test-churn: build/relay_churn reference-checkout
-	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py --churn
+	IROH_REFERENCE="$(CHECKOUT)" python3 -B tests/relays.py --churn
 
 .PHONY: bench reference-release test-impaired
 reference-release:
 	bash tests/checkout.sh --release
 
 bench: build/bench reference-release
-	IROH_REFERENCE=build/reference/target/release/iroh-reference python3 -B tests/bench.py $(BENCH_ARGS)
+	IROH_REFERENCE="$(RELEASE)" python3 -B tests/bench.py $(BENCH_ARGS)
 
 test-impaired: build/bench reference-release
-	IROH_REFERENCE=build/reference/target/release/iroh-reference python3 -B tests/impaired.py
+	IROH_REFERENCE="$(RELEASE)" python3 -B tests/impaired.py
+
+.PHONY: build-asan build-tsan test-asan test-tsan test-installed test-recovery
+build-asan build-tsan: build/NOTICES
+	$(MAKE) -f tests/sanitize.mk MODE=$(@:build-%=%) binaries
+
+test-asan: build-asan
+test-tsan: build-tsan
+test-asan test-tsan: reference-checkout
+	$(MAKE) -f tests/sanitize.mk MODE=$(@:test-%=%) run-sanitized
+
+test-installed: build/echo reference-checkout
+	FTLC="$(FTLC)" IROH_REFERENCE="$(CHECKOUT)" python3 -Bu tests/consumer.py --full
+
+test-recovery: build/peer build-asan reference-checkout
+	ASAN_OPTIONS=halt_on_error=1:exitcode=86 UBSAN_OPTIONS=halt_on_error=1:exitcode=86 \
+	    IROH_REFERENCE="$(CHECKOUT)" python3 -Bu tests/recovery.py
+
+.PHONY: verify
+verify: build/NOTICES reference reference-checkout
+	$(MAKE) reference-release
+	python3 -B tests/test_report.py
+	FTLC="$(FTLC)" python3 -Bu tests/verify.py

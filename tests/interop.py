@@ -11,7 +11,11 @@ import tempfile
 import threading
 from unittest.mock import patch
 
-CPP = "build/peer"
+if not __debug__:
+    raise RuntimeError("The interoperability tests require Python assertions")
+
+BIN_DIR = Path(os.environ.get("IROH_TEST_BIN_DIR", "build"))
+CPP = str(BIN_DIR / "peer")
 RUST = os.environ.get("IROH_REFERENCE", "tests/reference/target/debug/iroh-reference")
 ALPN = "iroh-example/echo/0"
 
@@ -178,7 +182,8 @@ def reject(case):
             result = sp.run(peer(client, "dial", ip, ticket, alpn=protocol),
                             capture_output=True, text=True, timeout=10)
             out, err = listener.communicate(timeout=10)
-            assert result.returncode > 0 and listener.returncode > 0, (result, out, err)
+            cpp, rust = (listener, result) if server == CPP else (result, listener)
+            assert cpp.returncode == 1 and rust.returncode > 0, (result, out, err)
             if case == "ALPN":
                 assert "120" in err or "protocol" in err.lower(), err
             else:

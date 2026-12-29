@@ -289,11 +289,35 @@ A sticky stream uses only that path, including for retransmissions. If the path 
 
 ## Verification
 
+### Full local run
+
+Run `make -j4 verify` from a Git checkout to build the library and run every suite below. Use a separate Rust Iroh checkout for the comparison. To reproduce the tested revision with a new clone, run
+
+```sh
+git clone https://github.com/n0-computer/iroh.git ../iroh
+git -C ../iroh checkout --detach 8c8b4be4f95fda1309dbd78e74f050322cac2b6f
+make -j4 verify IROH_SRC=../iroh
+```
+
+If you already have the Rust workspace, pass its path as `IROH_SRC`. The tests leave that checkout alone. In addition to the library build tools, install Python 3.8 or later, Cargo and Rust, the OpenSSL CLI, pkg-config, Clang and Clang++ with compiler-rt, Bubblewrap, util-linux, iproute2 with netem seed support, nftables and sysctl. Use a Linux host with unprivileged user, mount and network namespaces, IPv6 and UDP batching.
+
+Initial setup may fetch pinned dependencies and Cargo crates. The runner copies the current contents of Git-tracked files into a temporary directory, builds from the six pinned Git revisions and runs each stage in a disposable local network. Add new test files to Git before running it. The full run enables the 33-second idle relay test, UDP batching checks and the Rust-to-Rust NAT control. It tests all four client/server combinations on IPv4, IPv6, a sustained 25 GiB workload and five netem seeds.
+
+To run a clean checkout without downloads, set `IROH_TEST_SOURCE_CACHE` to the absolute path of a previous checkout's `build/` directory containing the six dependency repositories. Set `CARGO_NET_OFFLINE=true` with the required crates already cached. This reuses the Git sources and builds new C and C++ binaries.
+
+Each run gets a new directory under `build/verification/` with individual logs, revision and toolchain information in `run.json`, and JSON measurements. A failed stage stops the run and prints the log location. A completed run produces `report.md`. To regenerate it from saved results, run `python3 -B tests/report.py build/verification/<run-directory>` with the directory name printed by the runner. Generated results stay outside Git.
+
+### Individual checks
+
 `make check` runs the native FTLC tests. `make check-consumer` stages an installation in a temporary directory and builds both a single-file debug application and a project with separately compiled client and server files. With Bubblewrap installed, run `IROH_TEST_HIDE_SOURCE=1 make check-consumer` to hide the checkout while building the applications. These checks require no Rust toolchain.
 
 `make test` also requires Python 3, the OpenSSL CLI and Cargo. It builds a Rust peer pinned to Iroh 1.7.0 and runs both connection directions over loopback, checks hybrid-only and classical-only peers, endpoint identities, tickets, session resumption, 0-RTT acceptance and rejection, 1 MiB binary streams, unidirectional streams, datagrams, and rejects mismatched IDs and ALPN. The suite starts a local Rust HTTPS relay, checks certificate rejection, upgrades a relay-only ticket to UDP and checks the byte counters on the direct path. The relay tests keep a stream alive across two Rust relay outages and a silent failure of just one peer’s connection. Set `IROH_TEST_RELAY_IDLE=1` to include a 33-second idle period before the silent failure. The suite also migrates a live stream to a second UDP port or from IPv4 to IPv6, retires the original path and verifies the payload with both implementations. A local HTTPS fixture passes signed DNS data between C++ and Rust `iroh-dns` and checks rejection of an altered signature. No public relays or discovery servers are contacted.
 
 To check a cloned Rust workspace, run `make test-checkout IROH_SRC=../iroh`. This uses Cargo path overrides for the four Iroh crates in an isolated copy of the fixture.
+
+`make test-installed` installs to a temporary prefix, moves it, compares the four installed files with the build and checks the compiler version and paths reported by pkg-config. With the source tree hidden, it compiles external FTLC consumers and runs concurrency, async, direct, relay and discovery tests against the Rust checkout. Use `IROH_TEST_PREFIX="$HOME/.local" make test-installed` to check an existing installation without writing to the prefix. Use `IROH_TEST_PREFIX="$HOME/.local" make -j4 verify` to include both the relocated and existing installations in the same report.
+
+`make test-asan` and `make test-tsan` use independent Clang builds under `build/sanitizers/`. Both run the native tests, Rust checkout interoperability, relay, discovery and two-NAT suites. The first instruments the C++ library and native tests with AddressSanitizer and UndefinedBehaviorSanitizer, and the C dependencies with AddressSanitizer. The second uses ThreadSanitizer throughout the C and C++ build. Use `make build-asan` or `make build-tsan` to compile only.
 
 Run `make bench` for an optimized loopback comparison against the Rust checkout. It tests all four client/server combinations. Each pair uses one authenticated connection, a new bidirectional stream per echo and a byte-for-byte check of every reply. After warmup it reports the median of 50 small round trips and five 8 MiB transfers. Payload throughput counts bytes in both directions over the full request and response time. Process startup, handshake, payload construction and final comparison are outside the timer. To test IPv6 and larger requests use `make bench BENCH_ARGS='--address ::1 --mib 16 --rounds 7'`. These measurements depend on the host and do not predict WAN throughput.
 
@@ -305,4 +329,8 @@ Run `make test-nat` to exercise the cloned Rust workspace with two separate Linu
 
 The NAT test requires unprivileged user and network namespaces, iproute2, nftables and util-linux. It creates only disposable network namespaces and refuses to configure an existing network. It models real kernel packet filtering and address translation locally. Public ISP behavior can differ.
 
-The [dependency build](tools/deps.sh) selects picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. It adapts picoquic for mutual raw public keys and NAT traversal, enables authenticated session tickets in picotls and works around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.
+`make test-recovery` runs 100 C++ client to Rust server transfers through the two NATs. It blocks direct UDP after 256 KiB for 50 FTLC and 25 ASan/UBSan transfers. Another 25 FTLC transfers disable keepalives, impose a four-second read timeout and cycle through 128, 192, 256, 144 and 224 KiB cutoffs. Each transfer checks the 1 MiB echo, unidirectional stream, datagrams and relay fallback. Any failure fails the run. There are no retries.
+
+Set `IROH_TEST_RESULTS` to a JSON file path to save measurements from an individual `make test-recovery`, `make bench` or `make test-impaired` run.
+
+The [source pins and patches](tools/sources.sh) and [dependency build](tools/deps.sh) select picoquic, picotls with its bundled minicrypto provider and mlkem-native, libsodium's Ed25519 implementation, BLAKE3 and Mbed TLS. They adapt picoquic for mutual raw public keys and NAT traversal, enable authenticated session tickets in picotls and work around an FTLC indirect-call issue in the picotls declaration. See `build/NOTICES` for bundled dependency notices.
