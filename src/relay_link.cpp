@@ -167,6 +167,7 @@ RelayLink::RelayLink(Identity& id, RelayConfig config, int notify, uint32_t time
     : impl_(std::make_unique<Impl>(id, std::move(config), notify, timeout)) {}
 RelayLink::~RelayLink() = default;
 const std::string& RelayLink::url() const { return impl_->config.url; }
+const RelayConfig& RelayLink::config() const { return impl_->config; }
 
 std::string RelayLink::wait_registration() {
     std::unique_lock lock(impl_->mutex);

@@ -11,6 +11,7 @@ public:
     ~RelayLink();
     std::string wait_registration();
     const std::string& url() const;
+    const RelayConfig& config() const;
     bool online() const;
     RelayStatus status() const;
     void probe();

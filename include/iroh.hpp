@@ -58,6 +58,7 @@ struct RelayConfig {
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint16_t quic_port = 0;
     std::string auth_token{};
+    bool operator==(const RelayConfig&) const = default;
 };
 
 struct Path {
@@ -385,6 +386,8 @@ public:
     void use_relay(const std::string& url, const std::string& ca_bundle = "/etc/ssl/certs/ca-certificates.crt");
     // Prefer UDP, choose among trusted relays, and exchange candidates with peers.
     void set_relays(const std::vector<RelayConfig>& relays);
+    std::optional<RelayConfig> insert_relay(RelayConfig relay);
+    std::optional<RelayConfig> remove_relay(const std::string& url);
     std::optional<Address> observed_addr() const;
     bool network_monitoring() const;
     void network_change();

@@ -23,6 +23,52 @@ static void verify(iroh::Connection& c, const std::string& url) {
     assert(paths.size() == 1 && paths[0].is_relay() && paths[0].relay == url);
 }
 
+static void dynamic(const iroh::RelayConfig& first, const iroh::RelayConfig& second) {
+    iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
+    a.set_relays({first, second});
+    a.listen({"live"});
+    assert(!b.insert_relay(first));
+    b.wait_online();
+    auto client = b.connect(a.addr(), "live");
+    auto server = a.accept();
+    auto tx = client.open_bi();
+    tx.write_all("one");
+    auto rx = server.accept_bi();
+    assert(rx.read(3) == "one");
+    verify(client, first.url);
+    auto events = b.watch();
+    assert(!b.insert_relay(second));
+    wait_for(b, {first.url, second.url});
+    assert(b.insert_relay(second) == second);
+    assert(b.remove_relay(first.url) == first);
+    assert(!b.remove_relay(first.url));
+    wait_for(b, {second.url});
+    for (;;) {
+        auto event = events.next();
+        if (event.relay && event.relay->url == first.url && !event.relay->online) break;
+    }
+    tx.write_all("two");
+    assert(rx.read(3) == "two");
+    verify(client, second.url);
+    verify(server, second.url);
+    rx.write_all("ok");
+    assert(tx.read(2) == "ok");
+    assert(!b.insert_relay(first));
+    wait_for(b, {second.url, first.url});
+    assert(b.remove_relay(second.url) == second);
+    tx.write_all("three");
+    tx.finish();
+    assert(rx.read_to_end(5) == "three");
+    verify(server, first.url);
+    verify(client, first.url);
+    client.close();
+    server.wait_closed();
+    iroh::Endpoint pinned({"127.0.0.1", 0});
+    pinned.use_relay(first.url, first.ca_bundle);
+    assert(pinned.remove_relay(first.url) == first);
+    assert(pinned.addr().addresses.empty() && pinned.addr().relays.empty());
+}
+
 static void partial(const std::vector<iroh::RelayConfig>& links) {
     auto first = links[0].url, second = links[1].url;
     iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
@@ -68,6 +114,7 @@ int main(int argc, char** argv) {
         if (argc != 6) return 2;
         std::string first = argv[1], second = argv[3];
         std::vector<iroh::RelayConfig> options{{argv[5], argv[2]}, {first, argv[2]}, {second, argv[4]}};
+        dynamic(options[1], options[2]);
         iroh::Endpoint a({"0.0.0.0", 0}), b({"0.0.0.0", 0});
         a.set_relays(options);
         b.set_relays(options);

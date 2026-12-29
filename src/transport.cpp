@@ -84,8 +84,8 @@ struct State {
     bool reported_closed = false;
     Auth auth;
     Traversal traversal;
-    std::optional<size_t> relay_index;
-    std::vector<size_t> relay_choices;
+    std::string relay;
+    std::vector<std::string> relay_choices;
     std::deque<CustomAddr> custom_choices;
     uint64_t custom_at = 0;
     uint64_t backup_at = 0;
@@ -276,10 +276,11 @@ struct Socket {
     std::string failure;
     uint32_t timeout = 10000;
     bool automatic = false;
+    bool relay_only = false;
     std::vector<Address> candidates;
     struct RelayPeer {
         EndpointId id;
-        size_t index;
+        std::string url;
         bool retained = false;
     };
     std::vector<std::unique_ptr<RelayLink>> links;
@@ -644,11 +645,38 @@ struct Socket {
         links = std::move(next);
         relay_peers.clear();
         relay_ports.clear();
+        relay_only = !links.empty() && !automatic_mode;
+        set_automatic(automatic_mode);
+    }
+
+    void set_automatic(bool automatic_mode) {
         automatic = automatic_mode;
         auto tp = *picoquic_get_default_tp(engine.get());
         tp.n0_max_addresses = automatic && limits.multipath ? Traversal::limit : 0;
         picoquic_set_default_tp(engine.get(), &tp);
         wake();
+    }
+
+    // Keep URLs on connections and queued dials so removing a registration
+    // cannot silently retarget an in-flight packet to another relay.
+    RelayLink* find_link(const std::string& url) const {
+        for (auto& link : links) if (link->url() == url) return link.get();
+        return nullptr;
+    }
+
+    bool relay_online(const State& s) const {
+        auto link = find_link(s.relay);
+        return link && link->online();
+    }
+
+    RelayLink* alternative(const State& s, const std::string& exclude = {}) const {
+        for (auto& link : links) {
+            const auto& url = link->url();
+            if (url == exclude) continue;
+            if (std::find(s.relay_choices.begin(), s.relay_choices.end(), url) != s.relay_choices.end() &&
+                link->online()) return link.get();
+        }
+        return nullptr;
     }
 
     // A synthetic address represents the remote endpoint, so a change of
@@ -724,10 +752,10 @@ struct Socket {
         return NetAddr({"fd69:726f:6801::", key});
     }
 
-    std::optional<NetAddr> label(const EndpointId& id, size_t index) {
+    std::optional<NetAddr> label(const EndpointId& id, const std::string& url) {
         auto known = relay_ports.find(id.bytes);
         if (known != relay_ports.end()) {
-            relay_peers.at(known->second).index = index;
+            relay_peers.at(known->second).url = url;
             return NetAddr({"fd69:726f:6800::", known->second});
         }
         constexpr size_t limit = 4096;
@@ -736,7 +764,7 @@ struct Socket {
         // Synthetic relay addresses pass through the same inbound port
         // checks as UDP addresses. Never assign a reserved source port.
         auto key = allocate_port();
-        relay_peers[key] = {id, index};
+        relay_peers[key] = {id, url};
         relay_ports[id.bytes] = key;
         return NetAddr({"fd69:726f:6800::", key});
     }
@@ -765,7 +793,7 @@ struct Socket {
     EndpointAddr address() const {
         EndpointAddr result;
         result.id = identity.id;
-        if (links.empty() || automatic) result.addresses = advertised();
+        if (!relay_only) result.addresses = advertised();
         for (auto& [id, port] : transports) result.custom.push_back(port->local);
         for (auto& link : links)
             if (link->online()) result.relays.push_back(link->url());
@@ -782,7 +810,7 @@ struct Socket {
                       p->smoothed_rtt, p->bytes_sent, p->received, {}, p->cwin, p->bytes_in_transit, p->total_bytes_lost};
             auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
             if (auto route = relay_peer(peer))
-                info.relay = links[state.relay_index.value_or(route->index)]->url();
+                info.relay = state.relay.empty() ? route->url : state.relay;
             else if (auto route = custom_peer(peer)) {
                 info.custom = route->address;
                 info.local_custom = route->port->local;
@@ -860,7 +888,7 @@ struct Socket {
             auto n = port.receive(from, buf, 65536, segment);
             if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
             if (n < 0) io_error("recvmsg");
-            if (!n || synthetic(from.ptr()) || (!links.empty() && !automatic)) continue;
+            if (!n || synthetic(from.ptr()) || relay_only) continue;
             auto t = picoquic_current_time();
             if (size_t(n) > segment) ++metrics.udp_batches_received;
             i += (size_t(n) - 1) / segment;
@@ -878,15 +906,10 @@ struct Socket {
         }
     }
 
-    void peer_gone(const EndpointId& peer, size_t index) {
+    void peer_gone(const EndpointId& peer, const std::string& url) {
         for (auto& [c, s] : sessions) {
-            if (s->closed || s->relay_index != index || s->auth.expected != peer) continue;
-            for (size_t other : s->relay_choices) {
-                if (other != index && links[other]->online()) {
-                    s->relay_index = other;
-                    break;
-                }
-            }
+            if (s->closed || s->relay != url || s->auth.expected != peer) continue;
+            if (auto other = alternative(*s, url)) s->relay = other->url();
         }
     }
 
@@ -910,17 +933,18 @@ struct Socket {
                                          custom_local.ptr(), 0, 0, picoquic_current_time());
             }
         }
-        for (size_t index = 0; index < links.size(); ++index) {
+        for (auto& link : links) {
+            const auto& url = link->url();
             for (unsigned i = 0; i < 64; ++i) {
                 EndpointId peer;
                 size_t n;
-                if (!links[index]->receive(peer, buf, n)) break;
+                if (!link->receive(peer, buf, n)) break;
                 if (i == 63) wake();
                 if (!n) {
-                    peer_gone(peer, index);
+                    peer_gone(peer, url);
                     continue;
                 }
-                auto from = label(peer, index);
+                auto from = label(peer, url);
                 if (!from) continue;
                 metrics.relay_bytes_received += n;
                 picoquic_cnx_t* c = nullptr;
@@ -929,10 +953,10 @@ struct Socket {
                 if (c) {
                     auto s = state(c);
                     auto& choices = s->relay_choices;
-                    if ((!s->relay_index || c->latest_receive_time == t) &&
+                    if ((s->relay.empty() || c->latest_receive_time == t) &&
                         (s->ready ? s->auth.peer == peer : s->auth.expected && *s->auth.expected == peer) &&
-                        (choices.empty() || std::find(choices.begin(), choices.end(), index) != choices.end()))
-                        s->relay_index = index;
+                        (choices.empty() || std::find(choices.begin(), choices.end(), url) != choices.end()))
+                        s->relay = url;
                 }
             }
         }
@@ -961,20 +985,17 @@ struct Socket {
                     continue;
                 }
                 if (auto peer = relay_peer(to.ptr())) {
-                    size_t link = peer->index;
+                    auto link = find_link(peer->url);
                     if (auto it = sessions.find(c); it != sessions.end()) {
                         auto& s = *it->second;
-                        link = s.relay_index.value_or(link);
-                        if (!links[link]->online()) {
-                            for (size_t i : s.relay_choices) {
-                                if (links[i]->online()) { link = i; break; }
-                            }
-                        }
-                        s.relay_index = link;
+                        if (!s.relay.empty()) link = find_link(s.relay);
+                        if (!link || !link->online()) link = alternative(s);
+                        if (link) s.relay = link->url();
                     }
+                    if (!link) continue;
                     for (size_t off = 0; off < n; off += segment) {
                         auto count = std::min(segment, n - off);
-                        if (links[link]->send(peer->id, buf + off, count)) metrics.relay_bytes_queued += count;
+                        if (link->send(peer->id, buf + off, count)) metrics.relay_bytes_queued += count;
                     }
                 }
                 continue;
@@ -1032,10 +1053,9 @@ struct Socket {
                 return UINT64_MAX;
         }
         if (t < s.backup_at) return s.backup_at;
-        for (auto index : s.relay_choices) {
-            if (!links[index]->online()) continue;
-            s.relay_index = index;
-            auto target = label(s.auth.peer, index);
+        if (auto link = alternative(s)) {
+            s.relay = link->url();
+            auto target = label(s.auth.peer, s.relay);
             if (!target) return t + 1000000;
             int rc = picoquic_probe_new_path(s.conn, target->ptr(), relay_local.ptr(), t);
             if (!rc) picoquic_reinsert_by_wake_time(s.conn->quic, s.conn, t);
@@ -1071,7 +1091,7 @@ struct Socket {
                             auto mapped = q->observed();
                             if (old && mapped && old != mapped) {
                                 for (auto& [c, s] : sessions) {
-                                    if (s->ready && !s->closed && s->relay_index && links[*s->relay_index]->online())
+                                    if (s->ready && !s->closed && relay_online(*s))
                                         s->traversal.mapping_changed(*port, t);
                                 }
                             }
@@ -1084,7 +1104,7 @@ struct Socket {
                         auto t = picoquic_current_time();
                         next_probe = std::min(next_probe, open_backup(*s, t));
                         next_probe = std::min(next_probe, try_custom(*s, t));
-                        bool online = s->relay_index && links[*s->relay_index]->online();
+                        bool online = relay_online(*s);
                         next_probe = std::min(next_probe, s->traversal.drive(routes, t, online));
                     }
                 }
@@ -1322,6 +1342,44 @@ void Endpoint::use_relay(const std::string& url, const std::string& ca_bundle) {
 void Endpoint::set_relays(const std::vector<RelayConfig>& relays) {
     std::lock_guard guard(socket_->mutex);
     socket_->configure_relays(relays, !relays.empty());
+}
+
+std::optional<RelayConfig> Endpoint::insert_relay(RelayConfig config) {
+    config.url = detail::relay_url(config.url);
+    std::unique_ptr<detail::RelayLink> retired;
+    auto& sock = *socket_;
+    std::lock_guard guard(sock.mutex);
+    sock.ensure_open();
+    auto it = std::find_if(sock.links.begin(), sock.links.end(), [&](auto& l) { return l->url() == config.url; });
+    if (it != sock.links.end() && (*it)->config() == config) return config;
+    auto next = std::make_unique<detail::RelayLink>(sock.identity, std::move(config), sock.wake_write.value, sock.timeout);
+    if (it == sock.links.end()) {
+        sock.links.push_back(std::move(next));
+    } else {
+        retired = std::exchange(*it, std::move(next));
+    }
+    if (!sock.relay_only && !sock.automatic) sock.set_automatic(true);
+    sock.wake();
+    if (retired) return retired->config();
+    return std::nullopt;
+}
+
+std::optional<RelayConfig> Endpoint::remove_relay(const std::string& url) {
+    auto canonical = detail::relay_url(url);
+    std::unique_ptr<detail::RelayLink> retired;
+    auto& sock = *socket_;
+    std::lock_guard guard(sock.mutex);
+    sock.ensure_open();
+    auto it = std::find_if(sock.links.begin(), sock.links.end(), [&](auto& l) { return l->url() == canonical; });
+    if (it == sock.links.end()) return std::nullopt;
+    retired = std::move(*it);
+    sock.links.erase(it);
+    for (auto& [c, s] : sock.sessions) {
+        if (s->closed || s->relay != canonical) continue;
+        if (auto next = sock.alternative(*s)) s->relay = next->url();
+    }
+    sock.wake();
+    return retired->config();
 }
 
 std::optional<Address> Endpoint::observed_addr() const {
@@ -1577,12 +1635,12 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
     auto attempt = [&](const EndpointAddr& remote, bool refresh) -> std::shared_ptr<detail::Session> {
         struct Target {
             detail::NetAddr addr;
-            std::optional<size_t> relay;
+            std::optional<std::string> relay;
             detail::UdpPort* port = nullptr;
             const CustomAddr* custom = nullptr;
         };
         std::vector<Target> targets;
-        if (sock.links.empty() || sock.automatic) {
+        if (!sock.relay_only) {
             for (auto& a : remote.addresses) {
                 if (!a.port) continue;
                 detail::NetAddr target(a);
@@ -1597,18 +1655,19 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
             if (it != sock.transports.end() && it->second->local != a && a.data.size() <= 65535)
                 targets.push_back({{}, std::nullopt, nullptr, &a});
         }
-        std::vector<size_t> choices;
-        for (size_t i = 0; i < sock.links.size(); ++i) {
-            bool match = !sock.automatic;
-            for (auto& url : remote.relays) {
-                try { if (detail::relay_url(url) == sock.links[i]->url()) match = true; }
-                catch (const Error&) {}
-            }
-            if (match) choices.push_back(i);
+        std::vector<std::string> choices;
+        for (auto& url : remote.relays) {
+            try { choices.push_back(detail::relay_url(url)); }
+            catch (const Error&) {}
         }
-        for (auto i : choices)
-            if (sock.links[i]->online()) targets.push_back({{}, i});
-        if (targets.empty() && !choices.empty()) targets.push_back({{}, choices.front()});
+        std::optional<std::string> offline;
+        for (auto& link : sock.links) {
+            if (sock.relay_only) choices.push_back(link->url());
+            else if (std::find(choices.begin(), choices.end(), link->url()) == choices.end()) continue;
+            if (link->online()) targets.push_back({{}, link->url()});
+            else if (!offline) offline = link->url();
+        }
+        if (targets.empty() && offline) targets.push_back({{}, offline});
         if (targets.empty() && !refresh) throw Error("no compatible direct address or trusted relay or custom transport");
         auto remaining = targets.size() + size_t(refresh);
         for (auto& target : targets) {
@@ -1630,7 +1689,7 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
             if (!c) throw Error("cannot allocate QUIC connection");
             auto s = sock.state(c);
             s->auth.expected = remote.id;
-            s->relay_index = target.relay;
+            if (target.relay) s->relay = *target.relay;
             s->relay_choices = choices;
             for (auto& option : targets) {
                 if (option.custom && option.custom != target.custom)
@@ -1755,7 +1814,7 @@ void Connection::set_path_policy(PathPolicy policy) {
     s.traversal.policy = policy;
     s.traversal.preferred.reset();
     s.traversal.fastest.reset();
-    s.traversal.prefer_direct(picoquic_current_time(), s.relay_index && sock.links[*s.relay_index]->online());
+    s.traversal.prefer_direct(picoquic_current_time(), sock.relay_online(s));
     sock.wake();
 }
 
@@ -1765,7 +1824,7 @@ void Connection::prefer_path(uint64_t id) {
     auto& s = *session_->state;
     s.check_path(id);
     s.traversal.preferred = id;
-    s.traversal.prefer_direct(picoquic_current_time(), s.relay_index && sock.links[*s.relay_index]->online());
+    s.traversal.prefer_direct(picoquic_current_time(), sock.relay_online(s));
     sock.wake();
 }
 

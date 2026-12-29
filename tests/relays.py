@@ -123,7 +123,7 @@ def main():
         advance(app)
         assert read(app) == "same stream survived both outages"
         assert app.wait(timeout=10) == 0
-        print("Trusted relay selection, failover, reconnect and stream continuity OK", flush=True)
+        print("Live relay changes, failover, reconnect and stream continuity OK", flush=True)
 
 
 def churn():
