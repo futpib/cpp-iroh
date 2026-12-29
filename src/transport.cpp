@@ -862,6 +862,8 @@ struct Socket {
             if (p->path_is_demoted || p->is_abandon_requested || !p->first_tuple->challenge_verified) continue;
             Path info{p->unique_path_id, {}, {}, !p->path_is_backup && p->nb_retransmit < 2,
                       p->smoothed_rtt, p->bytes_sent, p->received, {}, p->cwin, p->bytes_in_transit, p->total_bytes_lost};
+            info.spurious_retransmissions = p->nb_spurious;
+            info.max_reorder_gap = p->max_reorder_gap;
             auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
             if (auto route = relay_peer(peer))
                 info.relay = state.relay.empty() ? route->url : state.relay;

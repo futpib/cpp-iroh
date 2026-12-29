@@ -77,6 +77,8 @@ struct Path {
     uint64_t bytes_lost = 0;
     std::optional<CustomAddr> custom{};
     std::optional<CustomAddr> local_custom{};
+    uint64_t spurious_retransmissions = 0;
+    uint64_t max_reorder_gap = 0;
     bool is_relay() const { return !relay.empty(); }
     bool is_custom() const { return custom.has_value(); }
     bool is_ip() const { return !is_custom() && !is_relay(); }

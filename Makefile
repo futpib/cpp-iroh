@@ -31,16 +31,17 @@ build/echo: examples/echo.cpp build/libiroh.a
 build/%: tests/%.cpp build/libiroh.a
 	$(FTLC) $(FLAGS) -Iinclude $< -Lbuild -liroh -o $@
 
-build/retirement: tests/retirement.c build/libiroh.a
+build/retirement build/reordering: build/%: tests/%.c build/libiroh.a
 	$(FTLC) -Wall -Wextra -Werror $(INCLUDES) -include src/dependency-warnings.h $< -Lbuild -liroh -o $@
 
-check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/paths build/async build/hooks build/monitor build/custom build/config
+check: build/unit build/concurrency build/sessions build/streams build/lifecycle build/retirement build/reordering build/paths build/async build/hooks build/monitor build/custom build/config
 	./build/unit
 	./build/concurrency
 	./build/sessions
 	./build/streams
 	./build/lifecycle
 	./build/retirement
+	./build/reordering
 	./build/paths
 	./build/async
 	./build/hooks

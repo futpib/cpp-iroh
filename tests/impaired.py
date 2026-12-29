@@ -2,6 +2,7 @@
 
 import json
 import os
+import statistics
 from types import SimpleNamespace
 
 import bench
@@ -20,18 +21,28 @@ def main():
     rust = os.environ["IROH_REFERENCE"]
     cpp = "build/bench"
     args = SimpleNamespace(address="127.0.0.1", mib=4, rounds=3)
-    print("10 ms one-way delay, 1 ms jitter, 0.25% packet loss, three 4 MiB echoes per pair", flush=True)
-    print(" #  Client  Server  Median echo (ms)  Median payload (MiB/s)  Drops", flush=True)
+    seeds = [int(s) for s in os.getenv("IROH_TEST_NETEM_SEEDS", "123").split(",")]
+    print("10 ms one-way delay, 1 ms jitter, 0.25% packet loss, three 4 MiB echoes per seed", flush=True)
+    print("Seeds", *seeds, flush=True)
+    print(" #  Client  Server  Median echo (ms)  Median payload (MiB/s)  Total drops", flush=True)
     for index, (client, server) in enumerate([(cpp, cpp), (cpp, rust), (rust, cpp), (rust, rust)], 1):
-        run("tc", "qdisc", "add", "dev", "lo", "root", "netem",
-            "delay", "10ms", "1ms", "loss", "0.25%", "seed", "123")
-        latency, rate = bench.run(server, client, args)
-        drops = counters()
-        assert drops > 0 and latency >= 15000, "network impairment did not take effect"
+        latencies, rates, total = [], [], 0
+        for seed in seeds:
+            run("tc", "qdisc", "add", "dev", "lo", "root", "netem",
+                "delay", "10ms", "1ms", "loss", "0.25%", "seed", str(seed))
+            try:
+                latency, rate = bench.run(server, client, args)
+                drops = counters()
+                assert drops > 0 and latency >= 15000, "network impairment did not take effect"
+                latencies.append(latency)
+                rates.append(rate)
+                total += drops
+            finally:
+                run("tc", "qdisc", "del", "dev", "lo", "root")
+        latency, rate = statistics.median(latencies), statistics.median(rates)
         c = "C++" if client == cpp else "Rust"
         s = "C++" if server == cpp else "Rust"
-        print(f"{index:2}  {c:<6}  {s:<6}  {latency / 1000:16.1f}  {rate:22.1f}  {drops:5}", flush=True)
-        run("tc", "qdisc", "del", "dev", "lo", "root")
+        print(f"{index:2}  {c:<6}  {s:<6}  {latency / 1000:16.1f}  {rate:22.1f}  {total:11}", flush=True)
 
 
 if __name__ == "__main__":
