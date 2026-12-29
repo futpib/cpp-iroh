@@ -53,7 +53,7 @@ s=../sodium/src/libsodium
     "$q"/{token_store,tls_api,tp_names,transport,unified_log,util}.c
 mv transport.o quic_transport.o
 "${compile[@]}" -I../generated -I"$p/include" -I../mlkem/mlkem -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -I"$c" -I"$c/ext" -Wno-shift-count-overflow \
-    -I"$p/lib" ../generated/picotls.c "$p"/lib/{hpke,pembase64}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
+    -I"$p/lib" ../generated/picotls.c "$p"/lib/{hpke,pembase64,fusion}.c "$p"/lib/cifra/{x25519,x25519mlkem768,aes128,aes256,chacha20,random}.c \
     "$c"/{aes,blockwise,chash,curve25519,drbg,hmac,gcm,gf128,modes,poly1305,sha256,sha512}.c
 "${compile[@]}" -I"$c" -I"$c/ext" -o cf_chacha20.o "$c/chacha20.c"
 "${compile[@]}" -I"$s/include/sodium" -DCONFIGURED=1 -DHAVE_TI_MODE -DNATIVE_LITTLE_ENDIAN \
@@ -75,5 +75,6 @@ mkdir -p mbed
     cat ../blake3/LICENSE_CC0 ../mbedtls/LICENSE
     cat ../picoquic/LICENSE ../sodium/LICENSE
     head -n 21 "$p/lib/picotls.c"
+    head -n 21 "$p/lib/fusion.c"
     cat "$p/deps/cifra/COPYING" ../mlkem/LICENSE
 } > ../NOTICES

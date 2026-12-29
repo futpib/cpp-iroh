@@ -59,6 +59,16 @@ def exchange(server, client, ip, stale=None, adapters=None):
                 listener.kill()
 
 
+def ciphers():
+    suites = sp.check_output([CPP, "ciphers"], text=True).split()
+    assert "chacha" in suites
+    for cipher in suites:
+        print(f"Testing {cipher} only", flush=True)
+        with patch.dict(os.environ, IROH_TEST_CIPHER=cipher):
+            exchange(RUST, CPP, "127.0.0.1")
+            exchange(CPP, RUST, "127.0.0.1")
+
+
 def custom(server, client):
     a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
     with a, b:
@@ -222,6 +232,7 @@ if __name__ == "__main__":
         exchange(CPP, RUST, "127.0.0.1")
         print("Classical X25519 fallback OK", flush=True)
     print("Testing X25519MLKEM768", flush=True)
+    ciphers()
     custom(CPP, RUST)
     custom(RUST, CPP)
     for ip in ["127.0.0.1", "::1"]:

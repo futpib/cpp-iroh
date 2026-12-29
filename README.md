@@ -106,6 +106,10 @@ Use `stream.reset(code)` to abort a send and `stream.stop(code)` to cancel a rec
 
 Call `ep.close(code, reason)` to stop accepting, interrupt pending dials and blocked reads, and close all connections on a shared endpoint. It waits up to three seconds for QUIC to drain, or less if the endpoint timeout is shorter, then releases its UDP sockets and shuts down relay workers. Network operations on closed handles throw `iroh::Closed`. Check `ep.is_closed()` from other threads. Dropping the last handle without calling `close` skips the drain wait.
 
+## TLS cipher selection
+
+`iroh::Endpoint::supported_cipher_suites()` lists the default TLS 1.3 preferences on this CPU. On supported x86-64 CPUs the library uses picotls Fusion for AES-128-GCM and AES-256-GCM. ChaCha20-Poly1305 remains available on all supported systems. To restrict the list, call `ep.set_cipher_suites({iroh::CipherSuite::chacha20_poly1305_sha256})` before connecting or listening. Changing suites clears cached sessions. Read `connection.cipher_suite()` for the negotiated result.
+
 ## Resuming a session
 
 Keep an endpoint alive to reuse TLS sessions. The cache is in memory, bound to the peer ID and ALPN, with up to 256 tickets in each direction and a ten-minute lifetime. Call `ep.clear_sessions()` to forget them. Full handshakes require both signatures. Resumption requires a matching ticket and fresh key exchange. A server keeps the authenticated client ID with each single-use ticket and checks the current listener pin. To pin before advertising, use `ep.listen({"my-protocol/1"}, expected_id)`.

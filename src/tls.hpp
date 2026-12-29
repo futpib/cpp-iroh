@@ -51,6 +51,8 @@ struct Auth {
 
 Auth& auth_for(picoquic_cnx_t* conn);
 void configure_tls(picoquic_quic_t* quic, Identity& identity);
+std::vector<CipherSuite> supported_ciphers();
+void configure_ciphers(picoquic_quic_t* quic, const std::vector<CipherSuite>& order);
 ptls_t* tls_handle(picoquic_cnx_t* conn);
 
 }

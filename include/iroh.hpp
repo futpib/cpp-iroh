@@ -184,6 +184,10 @@ private:
 
 enum class PathPolicy { prefer_direct, lowest_rtt, round_robin };
 
+enum class CipherSuite : uint16_t {
+    aes128_gcm_sha256 = 0x1301, aes256_gcm_sha384 = 0x1302, chacha20_poly1305_sha256 = 0x1303
+};
+
 struct StreamAffinity {
     enum class Mode { any, sticky, block };
     Mode mode = Mode::any;
@@ -232,6 +236,7 @@ public:
     bool incoming() const;
     std::string alpn() const;
     bool hybrid_key_exchange() const;
+    CipherSuite cipher_suite() const;
     bool resumed() const;
     bool early_data_accepted() const;
     bool multipath() const;
@@ -349,6 +354,8 @@ public:
     void clear_hooks();
     void set_require_retry(bool enabled);
     Connection accept();
+    static std::vector<CipherSuite> supported_cipher_suites();
+    void set_cipher_suites(const std::vector<CipherSuite>& order);
     void set_accept_0rtt(bool enabled);
     void clear_sessions();
     Connection connect(const EndpointAddr& remote, std::string_view alpn);

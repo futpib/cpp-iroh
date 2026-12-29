@@ -5,6 +5,7 @@
 #include <cstring>
 #include <picoquic_internal.h>
 #include <picoquic_crypto_provider_api.h>
+#include <picotls/fusion.h>
 #include <crypto_sign_ed25519.h>
 #include <utils.h>
 
@@ -225,8 +226,48 @@ void configure_tls(picoquic_quic_t* quic, Identity& identity) {
     config->certificates.count = 1;
     memcpy(cert->base, prefix, sizeof(prefix));
     memcpy(cert->base + sizeof(prefix), identity.id.bytes.data(), 32);
-    if (picoquic_set_cipher_suite(quic, PICOQUIC_CHACHA20_POLY1305_SHA256))
-        throw Error("TLS cipher unavailable");
+    configure_ciphers(quic, supported_ciphers());
+}
+
+// picotls selects an implementation based on this CPU. Run its process-wide
+// detection only once, even when several applications open endpoints at once.
+std::vector<CipherSuite> supported_ciphers() {
+    static const bool accelerated = ptls_fusion_is_supported_by_cpu() != 0;
+    if (accelerated) return {CipherSuite::aes128_gcm_sha256, CipherSuite::aes256_gcm_sha384,
+                             CipherSuite::chacha20_poly1305_sha256};
+    return {CipherSuite::chacha20_poly1305_sha256};
+}
+
+void configure_ciphers(picoquic_quic_t* quic, const std::vector<CipherSuite>& order) {
+    auto available = supported_ciphers();
+    if (order.empty() || order.size() > available.size()) throw Error("invalid TLS cipher list");
+    for (auto id : order) {
+        auto it = std::find(available.begin(), available.end(), id);
+        if (it == available.end()) throw Error("unsupported or duplicate TLS cipher");
+        available.erase(it);
+    }
+    static auto aes128 = [] {
+        auto suite = ptls_minicrypto_aes128gcmsha256;
+        suite.aead = &ptls_fusion_aes128gcm;
+        return suite;
+    }();
+    static auto aes256 = [] {
+        auto suite = ptls_minicrypto_aes256gcmsha384;
+        suite.aead = &ptls_fusion_aes256gcm;
+        return suite;
+    }();
+    auto suites = static_cast<ptls_cipher_suite_t**>(calloc(order.size() + 1, sizeof(ptls_cipher_suite_t*)));
+    if (!suites) throw Error("TLS cipher allocation failed");
+    for (size_t i = 0; i < order.size(); ++i) {
+        switch (order[i]) {
+        case CipherSuite::aes128_gcm_sha256: suites[i] = &aes128; break;
+        case CipherSuite::aes256_gcm_sha384: suites[i] = &aes256; break;
+        case CipherSuite::chacha20_poly1305_sha256: suites[i] = &ptls_minicrypto_chacha20poly1305sha256; break;
+        }
+    }
+    auto config = static_cast<ptls_context_t*>(quic->tls_master_ctx);
+    free(config->cipher_suites);
+    config->cipher_suites = suites;
 }
 
 }

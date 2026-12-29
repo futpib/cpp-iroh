@@ -279,13 +279,27 @@ static void sessions(iroh::Endpoint& ep, const char* ticket, std::string_view al
     }
 }
 
+static iroh::CipherSuite suite(std::string_view name) {
+    if (name == "aes128") return iroh::CipherSuite::aes128_gcm_sha256;
+    if (name == "aes256") return iroh::CipherSuite::aes256_gcm_sha384;
+    if (name == "chacha") return iroh::CipherSuite::chacha20_poly1305_sha256;
+    throw iroh::Error("unknown TLS cipher");
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && argv[1] == "ciphers"sv) {
+            for (auto id : iroh::Endpoint::supported_cipher_suites())
+                for (auto name : {"aes128", "aes256", "chacha"})
+                    if (suite(name) == id) std::cout << name << '\n';
+            return 0;
+        }
         if (argc < 4) return 2;
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         auto fd = std::getenv("IROH_TEST_CUSTOM_FD");
         auto ep = fd ? iroh::Endpoint::custom_only() : iroh::Endpoint({argv[3], 0});
+        if (auto cipher = std::getenv("IROH_TEST_CIPHER")) ep.set_cipher_suites({suite(cipher)});
         std::unique_ptr<CustomPair> adapter;
         if (fd) {
             adapter = std::make_unique<CustomPair>(ep, std::stoi(fd), serve);
@@ -363,6 +377,7 @@ int main(int argc, char** argv) {
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
+        if (auto cipher = std::getenv("IROH_TEST_CIPHER")) check(c.cipher_suite() == suite(cipher));
         if (upgrade && !std::getenv("IROH_TEST_BLOCKED")) {
             check(c.multipath());
             c.wait_direct();

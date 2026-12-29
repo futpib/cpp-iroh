@@ -15,6 +15,12 @@ int main() {
     iroh::Endpoint ep({"127.0.0.1", 0}, iroh::Seed{});
     auto id = iroh::EndpointId::parse("3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29");
     assert(ep.id() == id);
+    auto suites = iroh::Endpoint::supported_cipher_suites();
+    assert(!suites.empty());
+    ep.set_cipher_suites(suites);
+    rejects([&] { ep.set_cipher_suites({}); });
+    rejects([&] { ep.set_cipher_suites({suites.front(), suites.front()}); });
+    rejects([&] { ep.set_cipher_suites({iroh::CipherSuite(0)}); });
     assert(iroh::EndpointId::parse(id.hex()) == id);
 
     iroh::EndpointAddr a{id, {{"::1", 65535}, {"127.0.0.1", 4242}, {"::1", 65535}}, {"https://example.org/"}};
@@ -64,6 +70,8 @@ int main() {
     remote.addresses.push_back(ep.local_addr());
     auto c = dialer.connect(remote, "test");
     auto d = ep.accept();
+    assert(c.cipher_suite() == d.cipher_suite() && c.cipher_suite() == suites.front());
+    rejects([&] { ep.set_cipher_suites(suites); });
     assert(c.remote_id() == ep.id() && d.remote_id() == dialer.id());
     c.close();
     d.wait_closed();

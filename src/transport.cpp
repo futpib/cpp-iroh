@@ -92,6 +92,7 @@ struct State {
     int route_error = 0;
     bool ready = false;
     bool hybrid = false;
+    CipherSuite cipher{};
     bool resumed = false;
     bool early_data = false;
     bool closed = false;
@@ -473,6 +474,7 @@ struct Socket {
                 return -1;
             }
             s->hybrid = ptls_get_negotiated_group(tls) == PTLS_GROUP_X25519MLKEM768;
+            s->cipher = CipherSuite(ptls_get_cipher(tls)->id);
             s->resumed = ptls_is_psk_handshake(tls);
             s->early_data = s->client ? c->zero_rtt_data_accepted && c->nb_zero_rtt_sent
                                       : c->nb_zero_rtt_received != 0;
@@ -1344,6 +1346,16 @@ Connection Endpoint::accept() {
     return authorize(Connection(std::move(session)), hooks);
 }
 
+std::vector<CipherSuite> Endpoint::supported_cipher_suites() { return detail::supported_ciphers(); }
+
+void Endpoint::set_cipher_suites(const std::vector<CipherSuite>& order) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    if (!socket_->sessions.empty()) throw Error("endpoint already in use");
+    detail::configure_ciphers(socket_->engine.get(), order);
+    socket_->tickets.clear();
+}
+
 void Endpoint::set_accept_0rtt(bool enabled) {
     std::lock_guard guard(socket_->mutex);
     socket_->ensure_open();
@@ -1537,6 +1549,7 @@ EndpointId Connection::remote_id() const { return session_->state->auth.peer; }
 bool Connection::incoming() const { return !session_->state->client; }
 std::string Connection::alpn() const { return session_->state->alpn; }
 bool Connection::hybrid_key_exchange() const { return session_->state->hybrid; }
+CipherSuite Connection::cipher_suite() const { return session_->state->cipher; }
 bool Connection::resumed() const { return session_->state->resumed; }
 bool Connection::early_data_accepted() const { return session_->state->early_data; }
 
