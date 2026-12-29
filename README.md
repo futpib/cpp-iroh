@@ -100,11 +100,19 @@ for (;;) {
 
 ## Streams and shutdown
 
+Use `ep.transport_config()` to read the current `iroh::TransportConfig`. Change the copy and call `ep.set_transport_config(config)` before use. This clears cached sessions. Options include idle timeout, keepalive interval (zero disables keepalives), multipath, datagrams, initial bidirectional and unidirectional stream limits and congestion control (NewReno, Cubic or BBR). The per-stream window defaults to 256 KiB. Connection send and receive windows each default to 2 MiB and must each fit at least one stream window. The minimum stream window is 4 KiB. `open_bi()` and `open_uni()` wait for peer credit, subject to the endpoint timeout. The asynchronous variants return futures.
+
 `write_all` queues data with bounded buffering. Call `finish()` to send FIN, then `wait_sent()` to wait for transport acknowledgment. If the application needs to know that the recipient processed a request, wait for an application response. On a bidirectional stream, finishing or canceling one direction leaves the other direction usable.
 
 Use `stream.reset(code)` to abort a send and `stream.stop(code)` to cancel a receive. A peer reset raises `iroh::StreamReset` on reads. A peer stop raises `iroh::StreamStopped` on writes or when waiting for delivery. Both expose the peer's `code`. Use `connection.close(code, reason)` for an application close. Codes are unsigned 62-bit integers and the local close reason can contain up to 1024 bytes. After `wait_closed()`, inspect `close_code()` and `close_reason()`.
 
 Call `ep.close(code, reason)` to stop accepting, interrupt pending dials and blocked reads, and close all connections on a shared endpoint. It waits up to three seconds for QUIC to drain, or less if the endpoint timeout is shorter, then releases its UDP sockets and shuts down relay workers. Network operations on closed handles throw `iroh::Closed`. Check `ep.is_closed()` from other threads. Dropping the last handle without calling `close` skips the drain wait.
+
+### Datagram batches
+
+Use `c.max_datagram_size()` to check the negotiated payload limit. An empty optional means datagrams are unavailable. `c.send_many_datagrams(messages)` checks the whole batch for oversized entries, then queues it under one lock. A successful return counts queued items. Delivery and ordering are unreliable. `c.read_many_datagrams(n)` waits for one datagram and returns up to `n` in arrival order. Pass zero to return immediately.
+
+The outgoing queue defaults to 1 MiB including frame overhead. Ordinary sends can evict older datagrams. Inspect `c.datagram_send_buffer_space()` or use `send_datagram_wait` to wait for room. The incoming queue keeps the most recent 128 datagrams by default. Adjust `datagram_send_buffer` (bytes) and `datagram_receive_queue` (packet count) on the transport config. Connection stats count outbound evictions separately from receive drops. See [the configuration test](tests/config.cpp).
 
 ## TLS cipher selection
 

@@ -16,6 +16,9 @@
 #include <thread>
 #include <picoquic_internal.h>
 #include <picoquic_crypto_provider_api.h>
+#include <picoquic_bbr.h>
+#include <picoquic_cubic.h>
+#include <picoquic_newreno.h>
 
 namespace iroh::detail {
 
@@ -23,7 +26,6 @@ using Clock = std::chrono::steady_clock;
 using Time = Clock::time_point;
 using Lock = std::unique_lock<std::mutex>;
 using Millis = std::chrono::milliseconds;
-constexpr size_t window = 256 * 1024;
 using Hooks = std::vector<std::shared_ptr<const EndpointHooks>>;
 
 uint64_t now() {
@@ -76,6 +78,7 @@ struct Flow {
 
 struct State {
     picoquic_cnx_t* conn = nullptr;
+    TransportConfig limits;
     uint64_t serial = 0;
     ConnectionStats counters;
     bool reported_closed = false;
@@ -102,6 +105,47 @@ struct State {
     std::map<uint64_t, std::shared_ptr<Flow>> flows;
     std::deque<uint64_t> incoming[2];
     std::deque<std::string> datagrams;
+
+    std::optional<size_t> max_datagram_size() const {
+        check();
+        if (!limits.datagrams) return std::nullopt;
+        auto size = conn->remote_parameters.max_datagram_frame_size;
+        if (size < 2) return std::nullopt;
+        // Each DATAGRAM carries a type and a one- or two-byte length.
+        if (size < 67) return std::min<size_t>(63, size - 2);
+        return std::min<size_t>(1150, size - 3);
+    }
+
+    size_t datagram_space() const {
+        size_t used = 0;
+        for (auto p = conn->first_datagram; p; p = p->next_misc_frame)
+            used += sizeof(*p) + p->length;
+        return limits.datagram_send_buffer - used;
+    }
+
+    static size_t cost(size_t payload) {
+        return sizeof(picoquic_misc_frame_header_t) + (payload < 64 ? 2 : 3) + payload;
+    }
+
+    void validate_datagram(size_t size) const {
+        auto limit = max_datagram_size();
+        if (!limit || size > *limit) throw Error("datagram unsupported or too large");
+    }
+
+    void queue_datagram(std::string_view data, size_t& space) {
+        auto required = cost(data.size());
+        while (required > space) {
+            auto head = conn->first_datagram;
+            if (!head) throw Error("datagram send buffer too small");
+            space += sizeof(*head) + head->length;
+            picoquic_delete_misc_or_dg(&conn->first_datagram, &conn->last_datagram, head);
+            ++counters.datagrams_evicted;
+        }
+        if (picoquic_queue_datagram_frame(conn, data.size(), reinterpret_cast<const uint8_t*>(data.data())))
+            throw Error("cannot enqueue QUIC datagram");
+        space -= required;
+        ++counters.datagrams_queued;
+    }
 
     ConnectionStats stats() const {
         auto result = counters;
@@ -171,10 +215,10 @@ struct State {
                 auto len = size_t(p->length - p->offset);
                 total += len;
                 if (stream->stream_id == id) own += len;
-                if (total >= 8 * window || own >= window) return 0;
+                if (total >= limits.send_window || own >= limits.stream_window) return 0;
             }
         }
-        return std::min(window - own, 8 * window - total);
+        return std::min(limits.stream_window - own, limits.send_window - total);
     }
 
     int stream(uint64_t id, uint8_t* bytes, size_t len, picoquic_call_back_event_t event) {
@@ -182,7 +226,8 @@ struct State {
         if (!entry) {
             if (local(id)) { flows.erase(id); return 0; }
             auto& q = incoming[(id & 2) != 0];
-            if (q.size() >= 128) return -1;
+            auto limit = (id & 2) ? limits.max_uni_streams : limits.max_bi_streams;
+            if (q.size() >= std::max<size_t>(128, limit)) return -1;
             q.push_back(id);
             entry = std::make_shared<Flow>();
         }
@@ -195,7 +240,7 @@ struct State {
         } else if (event == picoquic_callback_stream_reset) {
             f.reset = picoquic_get_remote_stream_error(conn, id);
         } else {
-            if (len > window - f.available()) return -1;
+            if (len > limits.stream_window - f.available()) return -1;
             if (len) f.received.append(reinterpret_cast<char*>(bytes), len);
             if (event == picoquic_callback_stream_fin) f.fin = true;
             else {
@@ -214,6 +259,7 @@ struct Socket {
     Identity identity;
     Tickets tickets;
     Bindings sockets;
+    TransportConfig limits;
     bool batching = true;
     NetworkMonitor monitor;
     uint64_t refresh_at = 0;
@@ -273,18 +319,43 @@ struct Socket {
         picoquic_set_alpn_select_fn_v2(q, select_protocol);
         picoquic_set_cnx_deleted_callback(q, deleted, this);
         picoquic_set_default_pmtud_policy(q, picoquic_pmtud_blocked);
-        picoquic_set_default_multipath_option(q, 1);
-        picoquic_set_max_data_control(q, 8 * window);
-        auto tp = *picoquic_get_default_tp(q);
-        tp.initial_max_streams_bidi = tp.initial_max_streams_uni = 64;
-        tp.initial_max_stream_data_bidi_local = tp.initial_max_stream_data_bidi_remote = window;
-        tp.initial_max_stream_data_uni = window;
-        tp.initial_max_data = 8 * window;
-        tp.max_idle_timeout = 30000;
-        tp.max_datagram_frame_size = 1200;
-        tp.initial_max_path_id = 4;
-        picoquic_set_default_tp(q, &tp);
+        configure_transport(TransportConfig{});
         worker = std::thread([this] { run(); });
+    }
+
+    void configure_transport(const TransportConfig& config) {
+        ensure_open();
+        if (!sessions.empty()) throw Error("endpoint already in use");
+        if (config.stream_window < 4096 || config.receive_window < config.stream_window ||
+            config.send_window < config.stream_window || config.receive_window > (1ULL << 40) ||
+            config.send_window > (1ULL << 40))
+            throw Error("invalid stream windows");
+        if (config.datagrams && (!config.datagram_receive_queue || config.datagram_send_buffer < 1200))
+            throw Error("invalid datagram limits");
+        if (config.idle_timeout_ms && config.keep_alive_ms >= config.idle_timeout_ms)
+            throw Error("keepalive must precede the idle timeout");
+        auto q = engine.get();
+        switch (config.congestion_control) {
+        case CongestionControl::new_reno: picoquic_set_default_congestion_algorithm(q, picoquic_newreno_algorithm); break;
+        case CongestionControl::cubic: picoquic_set_default_congestion_algorithm(q, picoquic_cubic_algorithm); break;
+        case CongestionControl::bbr: picoquic_set_default_congestion_algorithm(q, picoquic_bbr_algorithm); break;
+        default: throw Error("unknown congestion controller");
+        }
+        limits = config;
+        picoquic_set_default_multipath_option(q, limits.multipath);
+        picoquic_set_max_data_control(q, limits.receive_window);
+        auto tp = *picoquic_get_default_tp(q);
+        tp.initial_max_streams_bidi = limits.max_bi_streams;
+        tp.initial_max_streams_uni = limits.max_uni_streams;
+        tp.initial_max_stream_data_bidi_local = tp.initial_max_stream_data_bidi_remote = limits.stream_window;
+        tp.initial_max_stream_data_uni = limits.stream_window;
+        tp.initial_max_data = limits.receive_window;
+        tp.max_idle_timeout = limits.idle_timeout_ms;
+        tp.max_datagram_frame_size = limits.datagrams ? 1200 : 0;
+        tp.initial_max_path_id = limits.multipath ? 4 : 0;
+        tp.n0_max_addresses = automatic && limits.multipath ? Traversal::limit : 0;
+        picoquic_set_default_tp(q, &tp);
+        tickets.clear();
     }
 
     Address add_bind(const Address& addr) {
@@ -382,6 +453,7 @@ struct Socket {
         auto& s = sessions[c];
         if (!s) {
             s = std::make_shared<State>();
+            s->limits = limits;
             s->serial = next_serial++;
             s->conn = c;
             s->client = picoquic_is_client(c);
@@ -484,7 +556,7 @@ struct Socket {
             if (s->client) ++self.metrics.outgoing;
             else ++self.metrics.incoming;
             if (!self.observers.readers.empty()) self.observers.send(s->notification(EventKind::connected));
-            picoquic_enable_keep_alive(c, 5000000);
+            if (s->limits.keep_alive_ms) picoquic_enable_keep_alive(c, uint64_t(s->limits.keep_alive_ms) * 1000);
             self.announce(s);
             break;
         }
@@ -521,8 +593,9 @@ struct Socket {
                 s->traversal.probe(id, bytes, len, static_cast<sockaddr*>(context), self.receiving);
             break;
         case picoquic_callback_datagram:
+            if (!s->limits.datagrams) return -1;
             ++s->counters.datagrams_received;
-            if (s->datagrams.size() == 128) {
+            if (s->datagrams.size() == s->limits.datagram_receive_queue) {
                 ++s->counters.datagrams_dropped;
                 s->datagrams.pop_front();
             }
@@ -556,7 +629,7 @@ struct Socket {
         relay_ports.clear();
         automatic = automatic_mode;
         auto tp = *picoquic_get_default_tp(engine.get());
-        tp.n0_max_addresses = automatic ? Traversal::limit : 0;
+        tp.n0_max_addresses = automatic && limits.multipath ? Traversal::limit : 0;
         picoquic_set_default_tp(engine.get(), &tp);
         wake();
     }
@@ -1064,9 +1137,16 @@ struct Session {
 
     ~Session() { close(0); }
 
-    uint64_t open(bool uni) {
-        state->check();
-        auto id = picoquic_get_next_local_stream_id(state->conn, uni);
+    uint64_t open(Lock& lock, bool uni) {
+        auto until = socket->deadline();
+        uint64_t id;
+        for (;;) {
+            state->check();
+            auto c = state->conn;
+            id = picoquic_get_next_local_stream_id(c, uni);
+            if (id / 4 < (uni ? c->max_streams_unidir_remote : c->max_streams_bidir_remote)) break;
+            socket->wait(lock, until);
+        }
         if (picoquic_add_to_stream(state->conn, id, nullptr, 0, 0)) throw Error("cannot open stream");
         state->flows[id] = std::make_shared<Flow>();
         return id;
@@ -1156,6 +1236,16 @@ std::vector<Address> Endpoint::bound_sockets() const {
     std::vector<Address> all;
     for (auto& port : socket_->sockets.ports) all.push_back(port->bound);
     return all;
+}
+
+void Endpoint::set_transport_config(const TransportConfig& config) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->configure_transport(config);
+}
+
+TransportConfig Endpoint::transport_config() const {
+    std::lock_guard guard(socket_->mutex);
+    return socket_->limits;
 }
 
 void Endpoint::set_udp_batching(bool enabled) {
@@ -1509,7 +1599,7 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         std::shared_ptr<detail::Session> session;
         try {
             queued = false;
-            bool early = allow_early && request && request->size() <= detail::window;
+            bool early = allow_early && request && request->size() <= s->limits.stream_window;
             s->auth.resume(c, s->alpn, early);
             if (picoquic_start_client_cnx(c)) throw Error("cannot initiate TLS handshake");
             if (early && picoquic_is_0rtt_available(c) && c->max_streams_bidir_remote &&
@@ -1668,12 +1758,12 @@ void Connection::abandon_path(uint64_t id) {
 }
 
 Stream Connection::open_bi() {
-    std::lock_guard guard(session_->socket->mutex);
-    return Stream(session_, session_->open(false));
+    detail::Lock lock(session_->socket->mutex);
+    return Stream(session_, session_->open(lock, false));
 }
 Stream Connection::open_uni() {
-    std::lock_guard guard(session_->socket->mutex);
-    return Stream(session_, session_->open(true));
+    detail::Lock lock(session_->socket->mutex);
+    return Stream(session_, session_->open(lock, true));
 }
 Stream Connection::accept_bi() {
     detail::Lock lock(session_->socket->mutex);
@@ -1684,31 +1774,90 @@ Stream Connection::accept_uni() {
     return Stream(session_, session_->accept(lock, true));
 }
 
+std::optional<size_t> Connection::max_datagram_size() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->max_datagram_size();
+}
+
+size_t Connection::datagram_send_buffer_space() const {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    if (!s.max_datagram_size()) return 0;
+    auto space = s.datagram_space();
+    auto header = sizeof(picoquic_misc_frame_header_t) + 3;
+    return space > header ? space - header : 0;
+}
+
 void Connection::send_datagram(std::string_view data) {
     std::lock_guard guard(session_->socket->mutex);
     auto& s = *session_->state;
-    s.check();
-    auto params = picoquic_get_transport_parameters(s.conn, 0);
-    if (data.size() > 1150 || data.size() + 3 > params->max_datagram_frame_size)
-        throw Error("datagram unsupported or too large");
-    if (picoquic_queue_datagram_frame(s.conn, data.size(), reinterpret_cast<const uint8_t*>(data.data())))
-        throw Error("cannot enqueue QUIC datagram");
-    ++s.counters.datagrams_queued;
+    s.validate_datagram(data.size());
+    auto space = s.datagram_space();
+    s.queue_datagram(data, space);
     session_->socket->wake();
+}
+
+void Connection::send_datagram_wait(std::string_view data) {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    auto until = sock.deadline();
+    for (;;) {
+        s.validate_datagram(data.size());
+        auto space = s.datagram_space();
+        if (space >= s.cost(data.size())) {
+            s.queue_datagram(data, space);
+            sock.wake();
+            return;
+        }
+        sock.wait(lock, until);
+    }
+}
+
+size_t Connection::send_many_datagrams(const std::vector<std::string>& data) {
+    if (data.empty()) return 0;
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    for (auto& item : data) s.validate_datagram(item.size());
+    auto space = s.datagram_space();
+    for (auto& item : data) s.queue_datagram(item, space);
+    session_->socket->wake();
+    return data.size();
 }
 
 std::string Connection::read_datagram() {
     auto& sock = *session_->socket;
     detail::Lock lock(sock.mutex);
     auto until = sock.deadline();
-    auto& q = session_->state->datagrams;
-    while (q.empty()) {
-        session_->state->check();
+    auto& s = *session_->state;
+    if (!s.limits.datagrams) throw Error("datagrams disabled");
+    while (s.datagrams.empty()) {
+        s.check();
         sock.wait(lock, until);
     }
-    auto data = std::move(q.front());
-    q.pop_front();
+    auto data = std::move(s.datagrams.front());
+    s.datagrams.pop_front();
     return data;
+}
+
+std::vector<std::string> Connection::read_many_datagrams(size_t max_count) {
+    std::vector<std::string> result;
+    if (!max_count) return result;
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto until = sock.deadline();
+    auto& s = *session_->state;
+    if (!s.limits.datagrams) throw Error("datagrams disabled");
+    while (s.datagrams.empty()) {
+        s.check();
+        sock.wait(lock, until);
+    }
+    result.reserve(std::min(max_count, s.datagrams.size()));
+    while (!s.datagrams.empty() && result.size() < max_count) {
+        result.push_back(std::move(s.datagrams.front()));
+        s.datagrams.pop_front();
+    }
+    return result;
 }
 
 void Connection::wait_closed() {
@@ -1869,12 +2018,12 @@ std::string Stream::read(size_t max_bytes) {
     auto data = f.received.substr(f.offset, max_bytes);
     f.offset += data.size();
     f.credit += data.size();
-    if (f.offset == f.received.size() || f.offset >= detail::window / 4) {
+    if (f.offset == f.received.size() || f.offset >= s.limits.stream_window / 4) {
         f.received.erase(0, f.offset);
         f.offset = 0;
     }
-    if (!f.fin && !s.closed && f.credit >= detail::window / 4) {
-        if (!picoquic_open_flow_control(s.conn, id_, detail::window - f.available())) f.credit = 0;
+    if (!f.fin && !s.closed && f.credit >= s.limits.stream_window / 4) {
+        if (!picoquic_open_flow_control(s.conn, id_, s.limits.stream_window - f.available())) f.credit = 0;
         sock.wake();
     }
     return data;

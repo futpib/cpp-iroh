@@ -363,7 +363,20 @@
  /*
 --- a/transport.c
 +++ b/transport.c
-@@ -467,6 +467,18 @@
+@@ -400,11 +400,7 @@
+         }
+     }
+
+-    if (!cnx->client_mode && cnx->local_parameters.max_datagram_frame_size == 0 &&
+-        cnx->remote_parameters.max_datagram_frame_size > 0) {
+-        cnx->local_parameters.max_datagram_frame_size = PICOQUIC_MAX_PACKET_SIZE;
+-    }
+-
++    /* Keep the local datagram policy independent of the offer from the peer. */
+     if (cnx->local_parameters.max_datagram_frame_size > 0 && bytes != NULL) {
+         bytes = picoquic_transport_param_type_varint_encode(bytes, bytes_max, picoquic_tp_max_datagram_frame_size,
+             cnx->local_parameters.max_datagram_frame_size);
+@@ -467,6 +463,18 @@
              bytes = picoquic_transport_param_type_varint_encode(bytes, bytes_max,
                  picoquic_tp_initial_max_path_id,
                  (uint64_t)cnx->local_parameters.initial_max_path_id);
@@ -382,7 +395,7 @@
          }
 
          if (cnx->local_parameters.address_discovery_mode > 0 && bytes != NULL) {
-@@ -553,6 +565,7 @@
+@@ -553,6 +561,7 @@
      cnx->remote_parameters.do_grease_quic_bit = 0;
      cnx->remote_parameters.enable_bdp_frame = 0;
      cnx->remote_parameters.initial_max_path_id = 0;
@@ -390,7 +403,7 @@
      cnx->remote_parameters.address_discovery_mode = 0;
      cnx->remote_parameters.is_reset_stream_at_enabled = 0;
      cnx->remote_parameters.is_scone_supported = 0;
-@@ -872,6 +885,13 @@
+@@ -872,6 +881,13 @@
                          else {
                              cnx->remote_parameters.do_grease_quic_bit = 1;
                          }

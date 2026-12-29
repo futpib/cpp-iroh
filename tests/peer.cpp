@@ -217,6 +217,34 @@ static void echo(iroh::Connection c, iroh::Endpoint ep) {
     c.wait_closed();
 }
 
+static void datagrams(iroh::Connection c, bool serve) {
+    if (std::getenv("IROH_TEST_NO_DATAGRAM")) {
+        check(!c.max_datagram_size() && !c.multipath());
+        if (serve) {
+            auto s = c.accept_bi();
+            s.write_all(s.read_to_end(32));
+            s.finish();
+        } else {
+            auto s = c.open_bi();
+            s.write_all("streams");
+            s.finish();
+            check(s.read_to_end(32) == "streams");
+        }
+    } else {
+        check(c.max_datagram_size().value() == 1150);
+        std::vector<std::string> batch{"one", std::string("x\0y", 3), "three"};
+        if (!serve) check(c.send_many_datagrams(batch) == batch.size());
+        size_t received = 0;
+        while (received < batch.size()) {
+            for (auto& item : c.read_many_datagrams(batch.size() - received))
+                check(item == batch.at(received++));
+        }
+        if (serve) check(c.send_many_datagrams(batch) == batch.size());
+    }
+    if (serve) c.wait_closed();
+    else c.close();
+}
+
 static void controls(iroh::Endpoint& ep, iroh::Connection c, bool serve) {
     constexpr auto reason = "test\0complete"sv;
     if (serve) {
@@ -299,6 +327,11 @@ int main(int argc, char** argv) {
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         auto fd = std::getenv("IROH_TEST_CUSTOM_FD");
         auto ep = fd ? iroh::Endpoint::custom_only() : iroh::Endpoint({argv[3], 0});
+        if (std::getenv("IROH_TEST_NO_DATAGRAM")) {
+            auto config = ep.transport_config();
+            config.datagrams = config.multipath = false;
+            ep.set_transport_config(config);
+        }
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) ep.set_cipher_suites({suite(cipher)});
         std::unique_ptr<CustomPair> adapter;
         if (fd) {
@@ -399,7 +432,9 @@ int main(int argc, char** argv) {
             check(direct && relay);
             std::cerr << "C++ direct path validated, relay in reserve\n";
         }
-        if (std::getenv("IROH_TEST_CONTROL")) {
+        if (std::getenv("IROH_TEST_DATAGRAMS")) {
+            datagrams(c, serve);
+        } else if (std::getenv("IROH_TEST_CONTROL")) {
             controls(ep, c, serve);
         } else if (serve) {
             echo(c, ep);

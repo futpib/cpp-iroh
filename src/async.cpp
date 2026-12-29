@@ -22,6 +22,14 @@ std::future<void> Connection::wait_direct_async() {
     return std::async(std::launch::async, &Connection::wait_direct, *this);
 }
 
+std::future<Stream> Connection::open_bi_async() {
+    return std::async(std::launch::async, &Connection::open_bi, *this);
+}
+
+std::future<Stream> Connection::open_uni_async() {
+    return std::async(std::launch::async, &Connection::open_uni, *this);
+}
+
 std::future<Stream> Connection::accept_bi_async() {
     return std::async(std::launch::async, &Connection::accept_bi, *this);
 }
@@ -32,6 +40,14 @@ std::future<Stream> Connection::accept_uni_async() {
 
 std::future<std::string> Connection::read_datagram_async() {
     return std::async(std::launch::async, &Connection::read_datagram, *this);
+}
+
+std::future<std::vector<std::string>> Connection::read_many_datagrams_async(size_t max_count) {
+    return std::async(std::launch::async, &Connection::read_many_datagrams, *this, max_count);
+}
+
+std::future<void> Connection::send_datagram_wait_async(std::string data) {
+    return std::async(std::launch::async, &Connection::send_datagram_wait, *this, std::move(data));
 }
 
 std::future<void> Connection::wait_closed_async() {

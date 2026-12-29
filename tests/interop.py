@@ -59,6 +59,14 @@ def exchange(server, client, ip, stale=None, adapters=None):
                 listener.kill()
 
 
+def datagrams():
+    for options in [{}, {"IROH_TEST_NO_DATAGRAM": "1"}]:
+        with patch.dict(os.environ, IROH_TEST_DATAGRAMS="1", **options):
+            exchange(RUST, CPP, "127.0.0.1")
+            exchange(CPP, RUST, "127.0.0.1")
+    print("Batch datagrams and negotiated stream-only connections OK", flush=True)
+
+
 def ciphers():
     suites = sp.check_output([CPP, "ciphers"], text=True).split()
     assert "chacha" in suites
@@ -233,6 +241,7 @@ if __name__ == "__main__":
         print("Classical X25519 fallback OK", flush=True)
     print("Testing X25519MLKEM768", flush=True)
     ciphers()
+    datagrams()
     custom(CPP, RUST)
     custom(RUST, CPP)
     for ip in ["127.0.0.1", "::1"]:

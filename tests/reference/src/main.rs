@@ -145,6 +145,42 @@ async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
     }
 }
 
+async fn datagrams(c: &iroh::endpoint::Connection, serve: bool) {
+    if env::var_os("IROH_TEST_NO_DATAGRAM").is_some() {
+        assert_eq!(c.max_datagram_size(), None);
+        if serve {
+            let (mut tx, mut rx) = c.accept_bi().await.unwrap();
+            let data = rx.read_to_end(32).await.unwrap();
+            tx.write_all(&data).await.unwrap();
+            tx.finish().unwrap();
+        } else {
+            let (mut tx, mut rx) = c.open_bi().await.unwrap();
+            tx.write_all(b"streams").await.unwrap();
+            tx.finish().unwrap();
+            assert_eq!(rx.read_to_end(32).await.unwrap(), b"streams");
+        }
+    } else {
+        let batch = ["one".into(), "x\0y".into(), "three".into()];
+        if !serve {
+            assert_eq!(c.send_many_datagrams(&batch).unwrap(), batch.len());
+        }
+        let mut received = 0;
+        let mut out: [_; 3] = std::array::from_fn(|_| Default::default());
+        while received < batch.len() {
+            received += c.read_many_datagrams(&mut out[received..]).await.unwrap();
+        }
+        assert_eq!(out, batch);
+        if serve {
+            assert_eq!(c.send_many_datagrams(&batch).unwrap(), batch.len());
+        }
+    }
+    if serve {
+        c.closed().await;
+    } else {
+        c.close(0u32.into(), b"done");
+    }
+}
+
 async fn controls(c: &iroh::endpoint::Connection, serve: bool) {
     use iroh::endpoint::{ConnectionError, ReadError};
     if serve {
@@ -365,6 +401,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_DATAGRAMS").is_some() {
+                return datagrams(&c, true).await;
+            }
             if env::var_os("IROH_TEST_CONTROL").is_some() {
                 return controls(&c, true).await;
             }
@@ -401,6 +440,9 @@ async fn main() {
             println!("peer {}", c.remote_id());
             assert_eq!(c.alpn(), alpn);
             check_path(&c, relayed).await;
+            if env::var_os("IROH_TEST_DATAGRAMS").is_some() {
+                return datagrams(&c, false).await;
+            }
             if env::var_os("IROH_TEST_CONTROL").is_some() {
                 return controls(&c, false).await;
             }

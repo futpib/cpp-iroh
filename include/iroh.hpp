@@ -124,6 +124,7 @@ struct ConnectionStats {
     uint64_t packets_sent = 0, packets_received = 0, retransmissions = 0;
     uint64_t stream_bytes_sent = 0, stream_bytes_received = 0;
     uint64_t datagrams_queued = 0, datagrams_received = 0, datagrams_dropped = 0;
+    uint64_t datagrams_evicted = 0;
 };
 
 struct EndpointMetrics {
@@ -184,6 +185,24 @@ private:
 };
 
 enum class PathPolicy { prefer_direct, lowest_rtt, round_robin };
+
+enum class CongestionControl { new_reno, cubic, bbr };
+
+struct TransportConfig {
+    size_t stream_window = 256 * 1024;
+    size_t send_window = 2 * 1024 * 1024;
+    size_t receive_window = 2 * 1024 * 1024;
+    size_t datagram_send_buffer = 1024 * 1024;
+    size_t datagram_receive_queue = 128;
+    uint32_t max_bi_streams = 64;
+    uint32_t max_uni_streams = 64;
+    uint32_t idle_timeout_ms = 30000;
+    uint32_t keep_alive_ms = 5000;
+    CongestionControl congestion_control = CongestionControl::new_reno;
+    bool multipath = true;
+    bool datagrams = true;
+    bool operator==(const TransportConfig&) const = default;
+};
 
 enum class CipherSuite : uint16_t {
     aes128_gcm_sha256 = 0x1301, aes256_gcm_sha384 = 0x1302, chacha20_poly1305_sha256 = 0x1303
@@ -253,16 +272,25 @@ public:
     Stream accept_bi();
     Stream accept_uni();
     void send_datagram(std::string_view data);
+    void send_datagram_wait(std::string_view data);
+    size_t send_many_datagrams(const std::vector<std::string>& data);
+    std::optional<size_t> max_datagram_size() const;
+    size_t datagram_send_buffer_space() const;
     std::string read_datagram();
+    std::vector<std::string> read_many_datagrams(size_t max_count);
     void wait_closed();
     bool is_closed() const;
     uint64_t close_code() const;
     std::string close_reason() const;
     void close(uint64_t code = 0, std::string_view reason = {});
     std::future<void> wait_direct_async();
+    std::future<Stream> open_bi_async();
+    std::future<Stream> open_uni_async();
     std::future<Stream> accept_bi_async();
     std::future<Stream> accept_uni_async();
     std::future<std::string> read_datagram_async();
+    std::future<std::vector<std::string>> read_many_datagrams_async(size_t max_count);
+    std::future<void> send_datagram_wait_async(std::string data);
     std::future<void> wait_closed_async();
 
 private:
@@ -327,6 +355,8 @@ public:
     Address bind_addr(Address address);
     std::vector<Address> bound_sockets() const;
     void set_udp_batching(bool enabled);
+    void set_transport_config(const TransportConfig& config);
+    TransportConfig transport_config() const;
     EndpointAddr addr() const;
     EndpointMetrics metrics() const;
     std::vector<RemoteInfo> remote_info(std::optional<EndpointId> peer = std::nullopt) const;
