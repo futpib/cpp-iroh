@@ -12,7 +12,42 @@ template<class F> void rejects(F fn) {
     throw std::runtime_error("expected failure");
 }
 
+static void graceful() {
+    std::promise<void> accepted, notify, other, finished;
+    auto ready = notify.get_future();
+    auto second = other.get_future();
+    auto done = finished.get_future();
+    iroh::Endpoint client({"127.0.0.1", 0}), server({"127.0.0.1", 0});
+    iroh::Router router(server);
+    router.accept("z", [&](iroh::Connection c) {
+        accepted.set_value();
+        ready.get();
+        c.send_datagram("done");
+        c.wait_closed();
+        finished.set_value();
+    }, [&] {
+        assert(router.is_shutdown() && !server.is_closed());
+        assert(second.wait_for(2s) == std::future_status::ready);
+        notify.set_value();
+        assert(done.wait_for(3s) == std::future_status::ready);
+    });
+    router.accept("a", [](iroh::Connection) { throw std::runtime_error("incorrect handler"); },
+                  [&] { other.set_value(); });
+    router.start(2);
+    auto c = client.connect_with_opts(server.addr(), "a", {{"z"}});
+    assert(c.alpn() == "z" && !router.is_shutdown());
+    accepted.get_future().get();
+    auto finish = std::async(std::launch::async, [&] { router.shutdown(); });
+    assert(c.read_datagram() == "done");
+    c.close();
+    finish.get();
+    router.shutdown();
+    assert(router.is_shutdown() && server.is_closed());
+    assert(router.stats().failed == 0);
+}
+
 int main() {
+    graceful();
     iroh::Endpoint a({"127.0.0.1", 0}), b({"127.0.0.1", 0});
     b.listen({"test"});
     auto incoming = b.accept_async();

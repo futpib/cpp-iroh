@@ -85,7 +85,9 @@ router.accept("echo/1", [](iroh::Connection c) {
 router.start(4);
 ```
 
-Configure handlers before starting. Each receives an authenticated connection and can use the ordinary blocking API. A handler exception closes its connection. `router.stats()` reports counts and the latest error. A started router owns the listener. Call `router.shutdown()` to close its endpoint, interrupt blocked operations, and join the handlers. The destructor does the same. Handlers doing work outside Iroh must arrange their own cancellation.
+Configure handlers before starting. The registration order sets ALPN preference. Each handler receives an authenticated connection and can use the ordinary blocking API. A handler exception closes its connection. `router.stats()` reports counts and the latest error.
+
+A started router owns the listener. Call `router.shutdown()` to stop dispatching work, close its endpoint, interrupt blocked operations and join the handlers. The destructor does the same. An optional third argument to `router.accept` registers a shutdown callback with no arguments. These callbacks run concurrently once shutdown starts and before the endpoint closes. They can signal active handlers to finish a request. Avoid waiting for the endpoint to close inside a callback. Use `router.is_shutdown()` to check whether shutdown has started.
 
 ### Endpoint hooks
 

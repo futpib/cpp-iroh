@@ -524,10 +524,11 @@ public:
     Router(const Router&) = delete;
     Router& operator=(const Router&) = delete;
     ~Router();
-    Router& accept(std::string alpn, Handler handler);
+    Router& accept(std::string alpn, Handler handler, std::function<void()> on_shutdown = {});
     void start(size_t workers = 8);
     Endpoint endpoint() const;
     RouterStats stats() const;
+    bool is_shutdown() const;
     void shutdown();
 
 private:
