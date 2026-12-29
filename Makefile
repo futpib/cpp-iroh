@@ -4,7 +4,7 @@ INCLUDES = -DPTLS_HAVE_LOG=0 -DPTLS_MINICRYPTO_HAVE_X25519MLKEM768=1 -Iinclude -
            -DMBEDTLS_USER_CONFIG_FILE='"mbed_config.h"' -Ibuild/generated -Ibuild/quic \
            -Ibuild/picotls/include -Ibuild/sodium/src/libsodium/include/sodium
 FLAGS = -Wall -Wextra -Werror -std=c++23
-OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o build/async.o build/router.o build/monitor.o build/custom.o
+OBJECTS = build/tls.o build/transport.o build/traversal.o build/qad.o build/address.o build/relay.o build/relay_link.o build/discovery.o build/async.o build/router.o build/monitor.o build/custom.o build/interfaces.o
 
 .PHONY: all check check-consumer test reference install clean
 all: build/libiroh.a build/echo

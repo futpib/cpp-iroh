@@ -208,7 +208,9 @@ Dialing tries IP, matching custom addresses, then trusted relays. With multipath
 
 On Linux the transport uses UDP segmentation and receive offload when supported. It falls back to individual datagrams otherwise. This changes only endpoint sockets. To disable batching for a particular endpoint, call `ep.set_udp_batching(false)`. `ep.metrics()` reports successful multi-packet sends and receives as `udp_batches_sent` and `udp_batches_received`.
 
-Call `ep.bind_addr({"::1", 0})` on an IPv4 endpoint to add IPv6. Each bind returns its actual local address. `ep.local_addr()` returns the first socket and `ep.bound_sockets()` lists all sockets. Specific binds are included in tickets. Wildcard binds such as `0.0.0.0` and `::` can share the same port and are omitted from tickets. Address discovery uses the first socket matching the relay's IP family.
+Call `ep.bind_addr({"::1", 0})` on an IPv4 endpoint to add IPv6. Each bind returns its actual local address. `ep.local_addr()` returns the first socket and `ep.bound_sockets()` lists all sockets. Specific binds are included in tickets. Wildcard binds such as `0.0.0.0` and `::` can share the same port. Address discovery uses the first socket matching the relay's IP family.
+
+To advertise addresses from wildcard sockets on Linux, call `ep.set_local_address_discovery(true)`. This can expose private addresses to peers, ticket holders and configured publishers. The endpoint queries the kernel for local addresses and updates them on network changes. If only loopback is available, it uses loopback for local testing. Pass `false` to disable this. Wildcard sockets advertise no interface addresses by default.
 
 Inspect `c.multipath()` and `c.paths()` for negotiated paths, RTT in microseconds and per-path QUIC byte counters. `c.wait_direct()` waits for a validated UDP path. The client can use `c.open_path(address)` to initiate validation of an additional route. To switch source ports or interfaces, call `c.open_path(address, ep.bind_addr(new_local))`. Check the new local and remote address pair appears in `c.paths()` before calling `c.abandon_path(old_id)`. Streams keep their identity across path changes.
 

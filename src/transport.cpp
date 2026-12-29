@@ -277,6 +277,7 @@ struct Socket {
     uint32_t timeout = 10000;
     bool automatic = false;
     bool relay_only = false;
+    std::optional<LocalAddresses> interfaces;
     std::vector<Address> candidates;
     struct RelayPeer {
         EndpointId id;
@@ -379,6 +380,7 @@ struct Socket {
         }
         auto bound = port->bound;
         sockets.ports.push_back(std::move(port));
+        if (interfaces) interfaces = local_addresses(sockets).value_or(LocalAddresses{});
         return bound;
     }
 
@@ -796,6 +798,13 @@ struct Socket {
                     result.insert(result.begin(), *addr);
             }
         }
+        if (interfaces) {
+            auto& local = result.empty() && interfaces->regular.empty() ? interfaces->loopback : interfaces->regular;
+            for (auto& addr : local) {
+                if (result.size() >= Traversal::limit) break;
+                if (std::find(result.begin(), result.end(), addr) == result.end()) result.push_back(addr);
+            }
+        }
         return result;
     }
 
@@ -1148,6 +1157,7 @@ struct Socket {
     }
 
     void network_change() {
+        if (interfaces) interfaces = local_addresses(sockets).value_or(LocalAddresses{});
         ++metrics.network_changes;
         observers.send(Event{EventKind::network_changed});
         refresh_at = 0;
@@ -1282,6 +1292,19 @@ std::vector<Address> Endpoint::bound_sockets() const {
     std::vector<Address> all;
     for (auto& port : socket_->sockets.ports) all.push_back(port->bound);
     return all;
+}
+
+void Endpoint::set_local_address_discovery(bool enabled) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    if (enabled) {
+        auto result = detail::local_addresses(socket_->sockets);
+        if (!result) throw Error("could not enumerate local addresses");
+        socket_->interfaces = std::move(result);
+    } else {
+        socket_->interfaces.reset();
+    }
+    socket_->wake();
 }
 
 void Endpoint::set_transport_config(const TransportConfig& config) {

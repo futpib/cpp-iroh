@@ -135,6 +135,20 @@ def start(cmd, env=None, interactive=False):
                 proc.kill()
 
 
+def interfaces(net):
+    prefix, ip = net[:2]
+    with start([*prefix, CPP, "interfaces", ip]) as peer:
+        assert line(peer) == "add"
+        args = ["2001:db8::123/128", "dev", "lo"]
+        run(*prefix, "ip", "addr", "add", *args, "nodad")
+        try:
+            assert line(peer) == "remove"
+        finally:
+            run(*prefix, "ip", "addr", "del", *args)
+        assert peer.wait(timeout=12) == 0
+    print("Wildcard addresses tracked interface changes and accepted a connection", flush=True)
+
+
 def exchange(a, b, env, server, client):
     print(f"Testing {client} behind {b[3]} -> {server} behind {a[3]}", flush=True)
     start_time = time.monotonic()
@@ -259,8 +273,10 @@ def restore(a, b, env, server):
 
 def main():
     isolated()
+    run(CPP, "interfaces", "127.0.0.1", timeout=15)
     with ExitStack() as stack:
         a = network(stack, 11, "192.0.2", "198.51.100")
+        interfaces(a)
         b = network(stack, 22, "198.51.100", "192.0.2")
         folder = stack.enter_context(tempfile.TemporaryDirectory())
         ca = folder + "/local.der"

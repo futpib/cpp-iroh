@@ -381,6 +381,7 @@ public:
     Address local_addr() const;
     Address bind_addr(Address address);
     std::vector<Address> bound_sockets() const;
+    void set_local_address_discovery(bool enabled);
     void set_udp_batching(bool enabled);
     void set_transport_config(const TransportConfig& config);
     TransportConfig transport_config() const;

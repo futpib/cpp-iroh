@@ -238,4 +238,10 @@ struct Bindings {
     }
 };
 
+struct LocalAddresses {
+    std::vector<Address> regular, loopback;
+};
+
+std::optional<LocalAddresses> local_addresses(const Bindings& sockets);
+
 }

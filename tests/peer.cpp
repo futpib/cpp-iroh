@@ -307,6 +307,41 @@ static void sessions(iroh::Endpoint& ep, const char* ticket, std::string_view al
     }
 }
 
+static void interfaces(std::string ip) {
+    iroh::Endpoint ep({"0.0.0.0", 0});
+    auto port = ep.local_addr().port;
+    ep.bind_addr({"::", port});
+    check(ep.addr().addresses.empty());
+    ep.set_local_address_discovery(true);
+    auto events = ep.watch();
+    auto wait = [&](std::vector<iroh::Address> addresses) {
+        for (;;) {
+            auto event = events.next();
+            if (event.address && event.address->addresses == addresses) return;
+        }
+    };
+    auto extra = ip == "127.0.0.1" ? "::1" : "2001:db8::123";
+    if (ip != "127.0.0.1") {
+        wait({{ip, port}});
+        std::cout << "add" << std::endl;
+    }
+    wait({{ip, port}, {extra, port}});
+    ep.listen({"interfaces"});
+    iroh::Endpoint dialer({ip, 0});
+    auto c = dialer.connect(ep.addr(), "interfaces");
+    auto d = ep.accept();
+    c.send_datagram("wildcard");
+    check(d.read_datagram() == "wildcard");
+    c.close();
+    d.wait_closed();
+    if (ip != "127.0.0.1") {
+        std::cout << "remove" << std::endl;
+        wait({{ip, port}});
+    }
+    ep.set_local_address_discovery(false);
+    check(ep.addr().addresses.empty());
+}
+
 static iroh::CipherSuite suite(std::string_view name) {
     if (name == "aes128") return iroh::CipherSuite::aes128_gcm_sha256;
     if (name == "aes256") return iroh::CipherSuite::aes256_gcm_sha384;
@@ -316,6 +351,10 @@ static iroh::CipherSuite suite(std::string_view name) {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && argv[1] == "interfaces"sv) {
+            interfaces(argv[2]);
+            return 0;
+        }
         if (argc == 2 && argv[1] == "ciphers"sv) {
             for (auto id : iroh::Endpoint::supported_cipher_suites())
                 for (auto name : {"aes128", "aes256", "chacha"})
