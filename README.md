@@ -39,6 +39,23 @@ std::string echo(const std::string& ticket, std::string_view request) {
 
 Run `build/echo` in one terminal. Pass the printed ticket to `build/echo TICKET hello` in a second terminal within 60 seconds. See [examples/echo.cpp](examples/echo.cpp) for both sides and [iroh.hpp](include/iroh.hpp) for the complete public API.
 
+### Opting into the n0 services
+
+The ordinary constructor and a default `EndpointConfig` use direct UDP with no directory or relay service. To opt into public services, bind with the n0 preset.
+
+```cpp
+auto cfg = iroh::EndpointConfig::n0();
+cfg.alpns = {"example/1"};
+auto ep = iroh::Endpoint::bind(cfg);
+ep.wait_online();
+auto id = ep.id().hex();
+auto connection = ep.accept();
+```
+
+Binding starts registration with the four n0 relays from Iroh 1.7.0 and enables QUIC address discovery. It binds IPv4 and IPv6 wildcard sockets and discovers local addresses. All configured binds must succeed. For IPv4 only, set `cfg.bind_addresses = {{"0.0.0.0", 0}}`. Tickets and authenticated peers can see IP addresses. The public signed directory receives the endpoint ID, relay URLs and any user data you choose to set. `wait_online()` waits for a relay registration. Check `ep.publish_status().published` separately before sharing just an ID.
+
+For a client, omit `cfg.alpns`, set `cfg.discovery->publish = iroh::PublishMode::disabled` before binding and use `ep.connect(iroh::EndpointId::parse(id), "example/1")`. The preset uses signed HTTPS lookup. DNS TXT lookup is an explicit choice. To use private services, replace **both** `cfg.relays` and `cfg.discovery->pkarr` before binding. Constructing the configuration makes no network requests.
+
 ## Serving several peers
 
 Call `listen` before advertising a ticket. The worker keeps processing QUIC traffic for all connections, including while an application thread blocks in `accept` or reads a different stream.

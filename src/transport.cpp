@@ -671,7 +671,8 @@ struct Socket {
         return 0;
     }
 
-    void configure_relays(const std::vector<RelayConfig>& configs, bool automatic_mode) {
+    void configure_relays(const std::vector<RelayConfig>& configs, bool automatic_mode,
+                          bool wait_for_registration = true) {
         ensure_open();
         if (!sessions.empty()) throw Error("endpoint already in use");
         std::vector<std::unique_ptr<RelayLink>> next;
@@ -681,14 +682,16 @@ struct Socket {
                 throw Error("duplicate relay");
             next.push_back(std::make_unique<RelayLink>(identity, std::move(config), wake_write.value, timeout));
         }
-        std::string last;
-        bool available = false;
-        for (auto& link : next) {
-            auto err = link->wait_registration();
-            if (err.empty()) available = true;
-            else last = std::move(err);
+        if (wait_for_registration && !next.empty()) {
+            std::string last;
+            bool available = false;
+            for (auto& link : next) {
+                auto err = link->wait_registration();
+                if (err.empty()) available = true;
+                else last = std::move(err);
+            }
+            if (!available) throw Error("no available relay: " + last);
         }
-        if (!next.empty() && !available) throw Error("no available relay: " + last);
         links = std::move(next);
         relay_peers.clear();
         relay_ports.clear();
@@ -1304,6 +1307,37 @@ Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
     : socket_(std::make_shared<detail::Socket>(std::move(bind), seed)) {}
 
 Endpoint::Endpoint(std::shared_ptr<detail::Socket> socket) : socket_(std::move(socket)) {}
+
+EndpointConfig EndpointConfig::n0() {
+    EndpointConfig config;
+    config.bind_addresses.push_back({"::", 0});
+    config.discover_local_addresses = true;
+    for (auto region : {"use1-1", "usw1-1", "euc1-1", "aps1-1"}) {
+        RelayConfig relay;
+        relay.url = std::string("https://") + region + ".relay.n0.iroh.link/";
+        relay.quic_port = 7842;
+        config.relays.push_back(std::move(relay));
+    }
+    config.discovery = DiscoveryConfig{Pkarr{}, PublishMode::relay_only};
+    return config;
+}
+
+Endpoint Endpoint::bind(const EndpointConfig& config, std::optional<Seed> seed) {
+    if (config.bind_addresses.empty()) throw Error("no UDP bind addresses");
+    Endpoint ep(config.bind_addresses.front(), seed);
+    ep.set_timeout(config.timeout_ms);
+    ep.set_transport_config(config.transport);
+    for (size_t i = 1; i < config.bind_addresses.size(); ++i)
+        ep.bind_addr(config.bind_addresses[i]);
+    if (config.discover_local_addresses) ep.set_local_address_discovery(true);
+    if (!config.alpns.empty()) ep.listen(config.alpns);
+    if (!config.relays.empty()) {
+        std::lock_guard guard(ep.socket_->mutex);
+        ep.socket_->configure_relays(config.relays, true, false);
+    }
+    if (config.discovery) ep.set_discovery(*config.discovery);
+    return ep;
+}
 
 Endpoint Endpoint::custom_only(std::optional<Seed> seed) {
     return Endpoint(std::make_shared<detail::Socket>(std::nullopt, seed));

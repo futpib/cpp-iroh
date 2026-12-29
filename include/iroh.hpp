@@ -417,10 +417,24 @@ struct PublishStatus {
     std::string last_error;
 };
 
+struct EndpointConfig {
+    std::vector<Address> bind_addresses{{"0.0.0.0", 0}};
+    std::vector<std::string> alpns{};
+    TransportConfig transport{};
+    uint32_t timeout_ms = 10000;
+    bool discover_local_addresses = false;
+    std::vector<RelayConfig> relays{};
+    std::optional<DiscoveryConfig> discovery{};
+
+    // Opt in to the public n0 relays and signed, relay-only publication.
+    static EndpointConfig n0();
+};
+
 class Endpoint {
 public:
     // The seed is the same 32 bytes used by iroh::SecretKey::from_bytes.
     explicit Endpoint(Address bind, std::optional<Seed> seed = std::nullopt);
+    static Endpoint bind(const EndpointConfig& config, std::optional<Seed> seed = std::nullopt);
     static Endpoint custom_only(std::optional<Seed> seed = std::nullopt);
     CustomTransport add_custom_transport(CustomAddr local);
     EndpointId id() const;

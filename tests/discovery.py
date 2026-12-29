@@ -11,6 +11,7 @@ import tempfile
 import threading
 
 from proxy import tunnel
+from relays import process, read
 
 
 class Directory(BaseHTTPRequestHandler):
@@ -79,6 +80,9 @@ def dns(zid):
 
 def main():
     rust = os.environ.get("IROH_REFERENCE", "tests/reference/target/debug/iroh-reference")
+    cpp_defaults = sp.check_output(["build/discovery", "defaults"], text=True).splitlines()
+    rust_defaults = sp.check_output([rust, "defaults"], text=True).splitlines()
+    assert sorted(cpp_defaults) == sorted(rust_defaults), (cpp_defaults, rust_defaults)
     with tempfile.TemporaryDirectory() as tmp:
         packet = Path(tmp, "payload")
         key, cert = Path(tmp, "key.pem"), Path(tmp, "cert.pem")
@@ -137,6 +141,16 @@ def main():
                 packet.write_bytes(http.updates[-1])
                 sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
                 print("ID-only and stale ticket dials, retry, metadata change and Rust verification OK")
+                relay_ca = packet.with_suffix(".der")
+                with process([rust, "relay", relay_ca]) as relay:
+                    url = read(relay)
+                    port = Path(f"{relay_ca}.port").read_text()
+                    http.updates.clear()
+                    request = [*cmd[:-1], "preset", url, relay_ca, port]
+                    ticket = sp.check_output(request, timeout=18, text=True).strip()
+                    packet.write_bytes(http.updates[-1])
+                    sp.run([rust, "resolve", packet, ticket], timeout=10, check=True)
+                print("n0 defaults match Rust, private relay publication and direct upgrade OK")
             finally:
                 http.shutdown()
                 thread.join()

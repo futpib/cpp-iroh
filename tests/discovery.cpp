@@ -121,9 +121,57 @@ static void automatic(iroh::Pkarr directory, uint16_t silent) {
     std::cout << updated.ticket() << '\n';
 }
 
+static void preset(iroh::Pkarr directory, const iroh::RelayConfig& relay) {
+    auto cfg = iroh::EndpointConfig::n0();
+    cfg.bind_addresses = {{"127.0.0.1", 0}, {"::1", 0}};
+    cfg.relays = {relay};
+    cfg.discovery->pkarr = directory;
+    cfg.alpns = {"preset"};
+    cfg.timeout_ms = 5000;
+    auto server = iroh::Endpoint::bind(cfg, iroh::Seed{});
+    server.wait_online();
+    if (server.bound_sockets().size() != 2) throw iroh::Error("missing dual-stack sockets");
+    cfg.alpns.clear();
+    cfg.discovery->publish = iroh::PublishMode::disabled;
+    auto client = iroh::Endpoint::bind(cfg);
+    client.wait_online();
+    auto wait = [&](uint64_t count) {
+        for (int i = 0; i < 400; ++i) {
+            if (server.publish_status().published >= count) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        throw iroh::Error("no relay publication");
+    };
+    wait(1);
+    server.set_user_data_for_address_lookup("auto updated");
+    wait(2);
+    auto peer = client.resolve(server.id());
+    if (peer.relays.size() != 1 || peer.relays[0] != relay.url || !peer.addresses.empty())
+        throw iroh::Error("expected only the configured relay in the directory");
+    auto c = client.connect(server.id(), "preset");
+    auto s = server.accept();
+    if (s.remote_id() != client.id()) throw iroh::Error("incorrect client");
+    c.wait_direct();
+    c.send_datagram("direct");
+    if (s.read_datagram() != "direct") throw iroh::Error("bad datagram");
+    c.close();
+    s.wait_closed();
+    std::cout << peer.ticket() << '\n';
+}
+
 int main(int argc, char** argv) {
-    if (argc != 4 && argc != 5) return 2;
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "defaults") {
+            auto cfg = iroh::EndpointConfig::n0();
+            std::cout << cfg.discovery->pkarr->url << '\n';
+            for (auto& relay : cfg.relays) std::cout << relay.url << ' ' << relay.quic_port << '\n';
+            return 0;
+        }
+        if (argc == 7 && std::string_view(argv[3]) == "preset") {
+            preset({argv[1], argv[2], 3000}, {argv[4], argv[5], uint16_t(std::stoi(argv[6]))});
+            return 0;
+        }
+        if (argc != 4 && argc != 5) return 2;
         if (std::string_view(argv[1]) == "dns") {
             dns(uint16_t(std::stoi(argv[2])), argv[3]);
             return 0;

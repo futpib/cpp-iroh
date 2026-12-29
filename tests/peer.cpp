@@ -383,7 +383,19 @@ int main(int argc, char** argv) {
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         auto fd = std::getenv("IROH_TEST_CUSTOM_FD");
-        auto ep = fd ? iroh::Endpoint::custom_only() : iroh::Endpoint({argv[3], 0});
+        bool preset = std::getenv("IROH_TEST_PRESET");
+        auto ep = [&] {
+            if (fd) return iroh::Endpoint::custom_only();
+            if (!preset) return iroh::Endpoint({argv[3], 0});
+            auto cfg = iroh::EndpointConfig::n0();
+            auto url = std::getenv("IROH_TEST_RELAY");
+            auto ca = std::getenv("IROH_TEST_CA");
+            auto qport = std::getenv("IROH_TEST_QAD_PORT");
+            check(url && ca && qport);
+            cfg.relays = {{url, ca, uint16_t(std::stoi(qport))}};
+            cfg.discovery.reset();
+            return iroh::Endpoint::bind(cfg);
+        }();
         if (std::getenv("IROH_TEST_CREDIT")) {
             auto config = ep.transport_config();
             config.max_bi_streams = config.max_uni_streams = 0;
@@ -413,7 +425,8 @@ int main(int argc, char** argv) {
             auto ca = std::getenv("IROH_TEST_CA");
             if (upgrade) {
                 auto qport = std::getenv("IROH_TEST_QAD_PORT");
-                ep.set_relays({{url, ca, uint16_t(qport ? std::stoi(qport) : 0)}});
+                if (preset) ep.wait_online();
+                else ep.set_relays({{url, ca, uint16_t(qport ? std::stoi(qport) : 0)}});
                 if (qport) {
                     for (int i = 0; i < 300 && !ep.observed_addr(); ++i)
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));

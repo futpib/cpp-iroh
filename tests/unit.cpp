@@ -15,6 +15,15 @@ int main() {
     iroh::Endpoint ep({"127.0.0.1", 0}, iroh::Seed{});
     auto id = iroh::EndpointId::parse("3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29");
     assert(ep.id() == id);
+    iroh::EndpointConfig config;
+    config.bind_addresses = {{"127.0.0.1", 0}};
+    config.alpns = {"configured"};
+    config.transport.stream_window = 65536;
+    auto configured = iroh::Endpoint::bind(config, iroh::Seed{});
+    assert(configured.id() == id && configured.transport_config().stream_window == 65536);
+    assert(configured.home_relay_status().empty() && configured.addr().addresses.size() == 1);
+    config.bind_addresses.clear();
+    rejects([&] { iroh::Endpoint::bind(config); });
     auto suites = iroh::Endpoint::supported_cipher_suites();
     assert(!suites.empty());
     ep.set_cipher_suites(suites);

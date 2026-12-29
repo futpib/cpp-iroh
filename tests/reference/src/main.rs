@@ -320,6 +320,18 @@ async fn main() {
             .init();
     }
     let args: Vec<_> = env::args().collect();
+    if args[1] == "defaults" {
+        println!("{}", iroh::address_lookup::N0_DNS_PKARR_RELAY_PROD);
+        let relays = iroh::defaults::prod::default_relay_map();
+        for relay in relays.relays::<Vec<_>>() {
+            println!(
+                "{} {}",
+                relay.url.signature_canonical().unwrap(),
+                relay.quic.as_ref().unwrap().port
+            );
+        }
+        return;
+    }
     if args[1] == "bench" {
         return bench::run(&args).await;
     }
