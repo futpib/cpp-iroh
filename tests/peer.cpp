@@ -488,7 +488,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(80));
             c.set_max_concurrent_bi_streams(1);
             c.set_max_concurrent_uni_streams(1);
-            c.set_receive_window(1024 * 1024);
+            c.set_receive_window(2 * 1024 * 1024);
         }
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) check(c.cipher_suite() == suite(cipher));
         if (std::getenv("IROH_TEST_BINDING")) {

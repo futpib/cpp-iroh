@@ -22,14 +22,14 @@ def run(*args, **kwargs):
     return sp.run(args, check=True, text=True, **kwargs)
 
 
-def isolated():
+def isolated(forwarding=True):
     # Refuse to touch any network unless we were launched inside a fresh
     # unshared netns. No named namespaces, host interfaces or host rules.
     if len(sys.argv) == 1:
         parent = str(os.stat(NETWORK).st_ino)
         user = str(os.stat("/proc/self/ns/user").st_ino)
         result = sp.run(["unshare", "--user", "--map-root-user", "--net", "--mount",
-                         sys.executable, "-B", __file__, parent, user])
+                         sys.executable, "-B", sys.argv[0], parent, user])
         if str(os.stat(NETWORK).st_ino) != parent:
             raise RuntimeError("parent namespace changed")
         sys.exit(result.returncode)
@@ -40,7 +40,8 @@ def isolated():
     if len(links) != 1 or links[0]["ifname"] != "lo" or "UP" in links[0]["flags"]:
         raise RuntimeError("expected a fresh, empty network namespace")
     run("ip", "link", "set", "lo", "up")
-    enable_forwarding([])
+    if forwarding:
+        enable_forwarding([])
 
 
 def enable_forwarding(prefix):

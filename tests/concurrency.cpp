@@ -7,6 +7,8 @@
 // Keep more than one connection window in flight. A blocked writer on
 // one stream must not prevent the application from reading another.
 static void multiplex(iroh::Connection& c, iroh::Connection& d) {
+    auto size = c.transport_config().stream_window * 3 / 2;
+    assert(size * 12 > c.transport_config().send_window);
     std::vector<iroh::Stream> tx, rx;
     std::vector<std::thread> writers;
     for (int i = 0; i < 12; ++i) {
@@ -16,8 +18,8 @@ static void multiplex(iroh::Connection& c, iroh::Connection& d) {
         assert(rx.back().read(1) == "x");
     }
     for (auto& stream : tx) {
-        writers.emplace_back([stream]() mutable {
-            auto data = std::string(384 * 1024, char(stream.id()));
+        writers.emplace_back([stream, size]() mutable {
+            auto data = std::string(size, char(stream.id()));
             stream.write_all(data);
             stream.finish();
             assert(stream.read_to_end(data.size()) == data);
@@ -26,8 +28,8 @@ static void multiplex(iroh::Connection& c, iroh::Connection& d) {
     }
     std::reverse(rx.begin(), rx.end());
     for (auto& stream : rx) {
-        auto data = stream.read_to_end(384 * 1024);
-        assert(data == std::string(384 * 1024, char(stream.id())));
+        auto data = stream.read_to_end(size);
+        assert(data == std::string(size, char(stream.id())));
         stream.write_all(data);
         stream.finish();
     }

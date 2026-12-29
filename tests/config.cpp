@@ -162,7 +162,7 @@ static void options() {
     limits.datagrams = limits.multipath = false;
     limits.stream_window = 8192;
     limits.receive_window = 32768;
-    limits.congestion_control = iroh::CongestionControl::cubic;
+    limits.congestion_control = iroh::CongestionControl::new_reno;
     iroh::ConnectOptions config{{"new", binary, binary}, limits};
     std::vector<std::string> seen;
     client.add_hooks({[&](const auto&, std::string_view name) -> std::optional<iroh::Rejection> {

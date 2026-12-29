@@ -209,16 +209,16 @@ enum class PathPolicy { prefer_direct, lowest_rtt, round_robin };
 enum class CongestionControl { new_reno, cubic, bbr };
 
 struct TransportConfig {
-    size_t stream_window = 256 * 1024;
-    size_t send_window = 2 * 1024 * 1024;
-    size_t receive_window = 2 * 1024 * 1024;
+    size_t stream_window = 1250000;
+    size_t send_window = 10000000;
+    size_t receive_window = 10000000;
     size_t datagram_send_buffer = 1024 * 1024;
     size_t datagram_receive_queue = 128;
-    uint32_t max_bi_streams = 64;
-    uint32_t max_uni_streams = 64;
+    uint32_t max_bi_streams = 100;
+    uint32_t max_uni_streams = 100;
     uint32_t idle_timeout_ms = 30000;
     uint32_t keep_alive_ms = 5000;
-    CongestionControl congestion_control = CongestionControl::new_reno;
+    CongestionControl congestion_control = CongestionControl::cubic;
     bool multipath = true;
     bool datagrams = true;
     bool operator==(const TransportConfig&) const = default;

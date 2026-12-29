@@ -87,7 +87,12 @@ test-nat: build/peer reference-checkout
 test-churn: build/relay_churn reference-checkout
 	IROH_REFERENCE=$(CHECKOUT) python3 -B tests/relays.py --churn
 
-.PHONY: bench
-bench: build/bench
+.PHONY: bench reference-release test-impaired
+reference-release:
 	bash tests/checkout.sh --release
+
+bench: build/bench reference-release
 	IROH_REFERENCE=build/reference/target/release/iroh-reference python3 -B tests/bench.py $(BENCH_ARGS)
+
+test-impaired: build/bench reference-release
+	IROH_REFERENCE=build/reference/target/release/iroh-reference python3 -B tests/impaired.py
