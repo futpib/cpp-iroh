@@ -11,7 +11,16 @@ make -C ~/code/cpp-iroh install
 ftlc -std=c++23 -I"$HOME/.local/include" main.cpp -L"$HOME/.local/lib" -liroh -o app
 ```
 
-To use a checkout directly, run `make` and point the include and library paths at `include/` and `build/`. The archive contains preprocessed sources so the installed library works even if the build tree is removed. No dependency headers or extra link flags are needed. Rebuild after changing compiler versions.
+The installation includes a relocatable `cpp-iroh.pc`. If you use pkg-config, build with
+
+```sh
+export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+ftlc main.cpp $(pkg-config --cflags --libs cpp-iroh) -o app
+```
+
+`pkg-config --variable=ftlc cpp-iroh` identifies the compiler and target that built the library. The package version is 0 for the unversioned development tree. Re-run `make install` after changing compiler versions. Make checks the compiler version and rebuilds the archive as needed.
+
+To use a checkout directly, run `make` and point the include and library paths at `include/` and `build/`. The archive contains preprocessed sources so the installed library works even if the build tree is removed. No dependency headers or extra link flags are needed.
 
 ```cpp
 #include <iroh.hpp>

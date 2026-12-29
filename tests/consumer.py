@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess as sp
 import tempfile
@@ -11,6 +12,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         prefix = Path(tmp, "prefix")
         sp.run(["make", "install", "DESTDIR=", f"PREFIX={prefix}"], check=True)
+        prefix = prefix.rename(Path(tmp, "relocated"))
         shutil.copyfile("examples/echo.cpp", Path(tmp, "app.cpp"))
         compiler = os.environ.get("FTLC", "ftlc")
         wrapper = []
@@ -34,6 +36,17 @@ def main():
                 if server.poll() is None:
                     server.kill()
 
+        if shutil.which("pkg-config"):
+            pc = dict(os.environ, PKG_CONFIG_PATH=str(prefix / "lib/pkgconfig"))
+
+            def query(option):
+                return sp.check_output(["pkg-config", option, "cpp-iroh"], env=pc, text=True).strip()
+
+            assert query("--variable=ftlc") == sp.check_output([compiler, "--version"], text=True).strip()
+            flags = [compiler, "-Wall", "-Wextra", "-Werror", *shlex.split(query("--cflags"))]
+            libs = shlex.split(query("--libs"))
+            print("Relocated pkg-config package OK")
+
         Path(tmp, "server.cpp").write_text("""#include <iroh.hpp>
 iroh::Endpoint listen_local() {
     iroh::Endpoint server({"127.0.0.1", 0});
@@ -50,11 +63,14 @@ int main() {
     auto incoming = server.accept_async();
     auto c = client.connect_async(server.addr(), "consumer").get();
     auto d = incoming.get();
+    auto closing = c.closed();
+    auto handle = server.weak_handle();
+    assert(handle.upgrade()->id() == server.id());
     c.send_datagram("from client.cpp");
     assert(d.read_datagram() == "from client.cpp");
     server.close(19);
     c.wait_closed();
-    assert(c.close_code() == 19);
+    assert(c.close_code() == 19 && closing.get().code == 19);
 }
 """)
         sp.run([*wrapper, *flags, "-c", "server.cpp", "client.cpp"], cwd=tmp, check=True)

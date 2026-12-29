@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: cpp-iroh
+Description: Native FTLC C++23 library for Iroh endpoint transport
+Version: 0
+Libs: -L${libdir} -liroh
+Cflags: -std=c++23 -I${includedir}
