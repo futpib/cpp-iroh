@@ -83,6 +83,8 @@ auto connection = ep.connect(iroh::EndpointId::parse(id_hex), "my-protocol/1");
 
 Lookup alone keeps publication off. To publish automatically, use `ep.set_discovery({directory, iroh::PublishMode::relay_only})` for relay URLs or `iroh::PublishMode::all` to include IP addresses, including private addresses. A separate worker signs and sends changes, refreshes every five minutes with a 30-second DNS TTL, and retries failures with backoff. Check `ep.publish_status()` for counts and the most recent error. `ep.clear_discovery()` stops the worker and disables lookup. It cannot recall records that have already been sent.
 
+For DNS TXT lookup set `config.dns = iroh::DnsLookup{{"127.0.0.1", 53}, "dns.iroh.link"}` on an `iroh::DiscoveryConfig` and pass it to `ep.set_discovery(config)`. The resolver must be a numeric address. This explicitly selects DNS for lookups. It never silently switches a signed lookup to DNS. DNS provides unsigned routing information, so use a trusted resolver. The TLS handshake still verifies the endpoint ID. The DNS client accepts UDP responses and reports truncation.
+
 For one signed update, call `ep.publish(directory, ep.addr())`. This sends every address in the argument with a default DNS TTL of 60 seconds. Use a stable seed for a persistent ID.
 
 ## Relays

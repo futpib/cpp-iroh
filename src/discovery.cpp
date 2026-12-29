@@ -1,4 +1,5 @@
 #include "discovery.hpp"
+#include "net.hpp"
 
 #include <arpa/inet.h>
 #include <crypto_sign_ed25519.h>
@@ -7,6 +8,7 @@
 #include <condition_variable>
 #include <ctime>
 #include <mutex>
+#include <poll.h>
 #include <thread>
 
 namespace iroh {
@@ -92,7 +94,7 @@ void add_address(EndpointAddr& addr, std::string_view text) {
         addr.addresses.push_back({ip, uint16_t(n)});
 }
 
-EndpointAddr parse_dns(EndpointId id, std::string_view dns) {
+EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& suffix = {}) {
     Reader r{dns};
     r.take(4);
     auto questions = r.number(2);
@@ -103,13 +105,14 @@ EndpointAddr parse_dns(EndpointId id, std::string_view dns) {
         r.take(4);
     }
     EndpointAddr addr{id, {}, {}};
-    auto expected = "_iroh." + id.z32();
+    auto expected = "_iroh." + id.z32() + suffix;
     for (size_t i = 0; i < answers; ++i) {
         auto name = r.name();
         auto type = r.number(2);
         auto cls = r.number(2);
         r.take(4);
         Reader value{r.take(r.number(2))};
+        for (char& c : name) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         if (name != expected || type != 16 || cls != 1) continue;
         std::string line;
         while (value.pos < value.data.size()) {
@@ -159,6 +162,64 @@ std::string encode_dns(const EndpointAddr& addr, uint32_t ttl) {
 }
 
 } // namespace
+
+EndpointAddr DnsLookup::resolve(EndpointId id) const {
+    using namespace std::chrono;
+    if (!timeout_ms || !server.port) throw Error("invalid DNS service");
+    std::string domain = origin;
+    if (domain.ends_with('.')) domain.pop_back();
+    if (domain.empty() || domain.size() > 194) throw Error("invalid DNS origin");
+    for (char& c : domain) {
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '.')
+            throw Error("invalid DNS origin");
+    }
+    auto name = "_iroh." + id.z32() + "." + domain;
+    std::string question;
+    for (size_t pos = 0;;) {
+        size_t end = name.find('.', pos);
+        auto len = (end == std::string::npos ? name.size() : end) - pos;
+        if (!len || len > 63) throw Error("invalid DNS label");
+        question += char(len);
+        question.append(name, pos, len);
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    question += be(0, 1) + be(16, 2) + be(1, 2);
+    uint16_t tx;
+    ptls_minicrypto_random_bytes(&tx, sizeof(tx));
+    // EDNS permits an entire Iroh address record to fit in one UDP response.
+    auto query = be(tx, 2) + be(0x0100, 2) + be(1, 2) + be(0, 4) + be(1, 2) + question
+               + be(0, 1) + be(41, 2) + be(1232, 2) + be(0, 6);
+    detail::NetAddr to(server);
+    detail::Fd fd;
+    fd.value = socket(to.storage.ss_family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd.value < 0 || ::connect(fd.value, to.ptr(), to.len)) detail::io_error("DNS socket");
+    auto until = steady_clock::now() + milliseconds(timeout_ms);
+    auto retry = steady_clock::now();
+    pollfd f{fd.value, POLLIN, 0};
+    for (;;) {
+        auto now = steady_clock::now();
+        if (now >= until) throw Timeout("DNS lookup timed out");
+        if (now >= retry) {
+            if (send(fd.value, query.data(), query.size(), 0) < 0) detail::io_error("DNS send");
+            retry = now + seconds(1);
+        }
+        int ms = int(duration_cast<milliseconds>(std::min(until, retry) - now).count()) + 1;
+        int ready = poll(&f, 1, ms);
+        if (!ready || (ready < 0 && errno == EINTR)) continue;
+        if (ready < 0) detail::io_error("DNS poll");
+        char data[4096];
+        auto n = recv(fd.value, data, sizeof(data), 0);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
+        if (n < 0) detail::io_error("DNS receive");
+        std::string_view packet(data, size_t(n));
+        if (n < 12 || packet.substr(0, 2) != std::string_view(query).substr(0, 2) ||
+            packet.substr(4, 2) != be(1, 2) || packet.substr(12, question.size()) != question) continue;
+        if ((data[2] & 0xfa) != 0x80 || (data[3] & 15)) throw Error("DNS reply failed or truncated");
+        return parse_dns(id, packet, "." + domain);
+    }
+}
 
 EndpointAddr Pkarr::resolve(EndpointId id) const {
     auto payload = detail::request_pkarr(*this, id, {});

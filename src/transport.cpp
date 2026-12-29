@@ -928,7 +928,12 @@ void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uin
 }
 
 void Endpoint::set_discovery(DiscoveryConfig config) {
-    if (!config.pkarr || !config.pkarr->timeout_ms) throw Error("invalid Pkarr service");
+    if (config.dns) {
+        if (!config.dns->timeout_ms || !config.dns->server.port) throw Error("invalid DNS service");
+        detail::NetAddr server(config.dns->server);
+    }
+    if ((!config.dns || config.publish != PublishMode::disabled) &&
+        (!config.pkarr || !config.pkarr->timeout_ms)) throw Error("invalid Pkarr service");
     if (config.publish != PublishMode::disabled && (!config.ttl || !config.republish_ms))
         throw Error("invalid publishing interval");
     socket_->configure_discovery(std::move(config));
@@ -947,6 +952,7 @@ EndpointAddr Endpoint::resolve(EndpointId remote) const {
     if (!socket_->directory) throw Error("no address lookup service configured");
     auto config = *socket_->directory;
     lock.unlock();
+    if (config.dns) return config.dns->resolve(remote);
     return config.pkarr->resolve(remote);
 }
 

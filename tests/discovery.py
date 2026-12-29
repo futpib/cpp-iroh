@@ -3,7 +3,9 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import os
 from pathlib import Path
+import socket
 import ssl
+import struct
 import subprocess as sp
 import tempfile
 import threading
@@ -46,6 +48,28 @@ class Directory(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
 
+def dns(zid):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
+        resolver.bind(("127.0.0.1", 0))
+        resolver.settimeout(4)
+        for mode in ["good", "truncated"]:
+            with sp.Popen(["build/discovery", "dns", str(resolver.getsockname()[1]), mode],
+                          stdout=sp.PIPE) as proc:
+                port = int(proc.stdout.readline())
+                msg, peer = resolver.recvfrom(2048)
+                question = b"\x05_iroh\x34" + zid.encode() + b"\x04test\x07invalid\0\0\x10\0\x01"
+                assert msg[12:].startswith(question)
+                value = f"127.0.0.1:{port}".encode()
+                record = b"\x05addr=" + bytes([len(value)]) + value
+                flags = 0x8180 if mode == "good" else 0x8380
+                answer = struct.pack("!HHHHH", flags, 1, 1, 0, 0) + question
+                answer += struct.pack("!HHHIH", 0xc00c, 16, 1, 30, len(record)) + record
+                resolver.sendto(bytes([msg[0] ^ 1, msg[1]]) + answer, peer)
+                resolver.sendto(msg[:2] + answer, peer)
+                assert proc.wait(timeout=6) == 0
+    print("DNS TXT lookup and ID-only connection OK")
+
+
 def main():
     rust = os.environ.get("IROH_REFERENCE", "tests/reference/target/debug/iroh-reference")
     with tempfile.TemporaryDirectory() as tmp:
@@ -60,6 +84,7 @@ def main():
         with HTTPServer(("127.0.0.1", 0), Directory) as http:
             http.socket = tls.wrap_socket(http.socket, server_side=True)
             zid, ticket = sp.check_output([rust, "publish", packet], text=True).split()
+            dns(zid)
             http.expected = "/pkarr/" + zid
             http.payload = packet.read_bytes()
             thread = threading.Thread(target=http.serve_forever, daemon=True)

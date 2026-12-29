@@ -133,11 +133,19 @@ struct Pkarr {
 
 enum class PublishMode { disabled, relay_only, all };
 
+struct DnsLookup {
+    Address server;
+    std::string origin = "dns.iroh.link";
+    uint32_t timeout_ms = 3000;
+    EndpointAddr resolve(EndpointId id) const;
+};
+
 struct DiscoveryConfig {
     std::optional<Pkarr> pkarr = Pkarr{};
     PublishMode publish = PublishMode::disabled;
     uint32_t republish_ms = 300000;
     uint32_t ttl = 30;
+    std::optional<DnsLookup> dns{};
 };
 
 struct PublishStatus {

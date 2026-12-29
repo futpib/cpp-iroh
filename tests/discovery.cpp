@@ -2,6 +2,30 @@
 #include <iostream>
 #include <thread>
 
+static void dns(uint16_t port, bool truncated) {
+    iroh::Endpoint server({"127.0.0.1", 0}, iroh::Seed{});
+    iroh::Endpoint client({"127.0.0.1", 0});
+    iroh::DiscoveryConfig config;
+    config.pkarr.reset();
+    config.dns = iroh::DnsLookup{{"127.0.0.1", port}, "test.invalid.", 2000};
+    client.set_discovery(config);
+    server.listen({"dns"});
+    std::cout << server.local_addr().port << std::endl;
+    if (truncated) {
+        try { client.resolve(server.id()); }
+        catch (const iroh::Error& e) {
+            if (std::string_view(e.what()).contains("truncated")) return;
+            throw;
+        }
+        throw iroh::Error("accepted truncated DNS");
+    }
+    auto connection = client.connect(server.id(), "dns");
+    auto peer = server.accept();
+    if (connection.remote_id() != server.id()) throw iroh::Error("incorrect DNS peer");
+    connection.close();
+    peer.wait_closed();
+}
+
 static void automatic(iroh::Pkarr directory) {
     iroh::Endpoint server({"127.0.0.1", 0}, iroh::Seed{});
     iroh::Endpoint client({"127.0.0.1", 0});
@@ -46,6 +70,10 @@ static void automatic(iroh::Pkarr directory) {
 int main(int argc, char** argv) {
     if (argc != 4) return 2;
     try {
+        if (std::string_view(argv[1]) == "dns") {
+            dns(uint16_t(std::stoi(argv[2])), std::string_view(argv[3]) == "truncated");
+            return 0;
+        }
         iroh::Pkarr directory{argv[1], argv[2], 3000};
         if (std::string_view(argv[3]) == "auto") {
             automatic(directory);
