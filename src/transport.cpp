@@ -792,6 +792,7 @@ struct Socket {
         } catch (const std::exception& e) {
             std::lock_guard guard(mutex);
             failure = e.what();
+            closing = true;
             changed.notify_all();
         }
     }

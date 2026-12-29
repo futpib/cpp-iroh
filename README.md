@@ -43,6 +43,28 @@ auto second = ep.accept();
 
 Dispatch each connection to an application thread or handle them sequentially. `connection.alpn()` identifies the negotiated protocol. The single-protocol convenience overload `accept(alpn, expected_id)` configures the listener before waiting. Use a consistent listener configuration while accepting concurrently. Each call times out independently. See [the concurrency test](tests/concurrency.cpp) for a runnable example.
 
+### Futures and protocol routing
+
+Blocking calls have asynchronous counterparts. For example, `auto f = ep.connect_async(addr, "example/1")` starts connecting immediately. `auto c = f.get()` returns the authenticated connection or rethrows its exception. The future owns its inputs and a copy of the handle. Keep the future until completion. Each outstanding asynchronous call uses a `std::async` thread, and destroying the last future can wait for that thread. Closing the endpoint interrupts pending transport waits.
+
+Use a router to serve multiple protocols with a bounded number of concurrent handlers.
+
+```cpp
+iroh::Router router(ep);
+router.accept("echo/1", [](iroh::Connection c) {
+    auto s = c.accept_bi();
+    s.write_all(s.read_to_end(65536));
+    s.finish();
+    s.wait_sent();
+}).accept("ping/1", [](iroh::Connection c) {
+    c.send_datagram(c.read_datagram());
+    c.wait_closed();
+});
+router.start(4);
+```
+
+Configure handlers before starting. Each receives an authenticated connection and can use the ordinary blocking API. A handler exception closes its connection. `router.stats()` reports counts and the latest error. A started router owns the listener. Call `router.shutdown()` to close its endpoint, interrupt blocked operations, and join the handlers. The destructor does the same. Handlers doing work outside Iroh must arrange their own cancellation.
+
 ## Streams and shutdown
 
 `write_all` queues data with bounded buffering. Call `finish()` to send FIN, then `wait_sent()` to wait for transport acknowledgment. If the application needs to know that the recipient processed a request, wait for an application response. On a bidirectional stream, finishing or canceling one direction leaves the other direction usable.
@@ -124,7 +146,7 @@ A sticky stream uses only that path, including for retransmissions. If the path 
 - Direct QUIC v1 over IPv4 or IPv6. Use a reachable numeric bind address for an advertised ticket. A wildcard address is for binding only. Dialing shares the timeout across matching addresses and retries unreachable or silent addresses. Authentication errors stop the dial.
 - TLS 1.3 uses Ed25519 raw public keys for both peers. Connections prefer X25519MLKEM768 and fall back to X25519 for classical peers. Inspect the negotiated result with `connection.hybrid_key_exchange()`. Pass an optional 32-byte seed to keep the same identity across runs. The dialer pins the endpoint ID. The listener can pass an expected ID to `accept` or authorize the verified `remote_id()` before handling data. Exchange tickets using a trusted channel.
 - Choose the same ALPN on both sides (1–255 opaque bytes, including embedded NULs). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
-- Blocking API with one QUIC worker per endpoint and a separate WebSocket worker for each configured relay. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
+- One QUIC worker per endpoint and a separate WebSocket worker for each configured relay. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
 - This is an experimental transport subset. Blobs, gossip and docs are separate protocols. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
 

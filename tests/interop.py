@@ -234,6 +234,8 @@ if __name__ == "__main__":
         with patch.dict(os.environ, IROH_TEST_CLEAR="1"):
             exchange(CPP, RUST, "127.0.0.1")
     concurrent()
+    with patch.dict(os.environ, IROH_TEST_ROUTER="1"):
+        concurrent()
     migration(CPP)
     migration(RUST)
     for flag in ["IROH_TEST_DUAL", "IROH_TEST_REBIND"]:

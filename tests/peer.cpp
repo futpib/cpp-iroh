@@ -1,6 +1,7 @@
 #include <iroh.hpp>
 #include <iostream>
 #include <cstdlib>
+#include <mutex>
 #include <thread>
 
 using namespace std::string_view_literals;
@@ -269,6 +270,25 @@ int main(int argc, char** argv) {
         std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << advertised.ticket() << std::endl;
         if (std::getenv("IROH_TEST_SESSIONS")) {
             sessions(ep, serve ? nullptr : argv[4], alpn);
+            return 0;
+        }
+        if (multi && std::getenv("IROH_TEST_ROUTER")) {
+            std::mutex log;
+            iroh::Router router(ep);
+            router.accept(std::string(alpn), [&](iroh::Connection c) {
+                {
+                    std::lock_guard guard(log);
+                    std::cout << "peer " << c.remote_id().hex() << std::endl;
+                }
+                echo(c, ep);
+            });
+            router.start(4);
+            for (int i = 0; i < 1300 && router.stats().completed != 4; ++i) {
+                if (auto stats = router.stats(); stats.failed) throw iroh::Error(stats.last_error);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            check(router.stats().completed == 4);
+            router.shutdown();
             return 0;
         }
         if (multi) {

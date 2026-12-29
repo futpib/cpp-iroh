@@ -47,8 +47,9 @@ iroh::Endpoint listen_local();
 int main() {
     auto server = listen_local();
     iroh::Endpoint client({"127.0.0.1", 0});
-    auto c = client.connect(server.addr(), "consumer");
-    auto d = server.accept();
+    auto incoming = server.accept_async();
+    auto c = client.connect_async(server.addr(), "consumer").get();
+    auto d = incoming.get();
     c.send_datagram("from client.cpp");
     assert(d.read_datagram() == "from client.cpp");
     server.close(19);

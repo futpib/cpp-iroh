@@ -2,6 +2,8 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -100,6 +102,10 @@ public:
     // An empty read means the peer sent FIN.
     std::string read(size_t max_bytes = 65536);
     std::string read_to_end(size_t limit);
+    std::future<void> write_all_async(std::string data);
+    std::future<void> wait_sent_async();
+    std::future<std::string> read_async(size_t max_bytes = 65536);
+    std::future<std::string> read_to_end_async(size_t limit);
 
 private:
     friend class Connection;
@@ -135,6 +141,11 @@ public:
     uint64_t close_code() const;
     std::string close_reason() const;
     void close(uint64_t code = 0, std::string_view reason = {});
+    std::future<void> wait_direct_async();
+    std::future<Stream> accept_bi_async();
+    std::future<Stream> accept_uni_async();
+    std::future<std::string> read_datagram_async();
+    std::future<void> wait_closed_async();
 
 private:
     friend class Endpoint;
@@ -208,11 +219,43 @@ public:
     std::pair<Connection, Stream> connect_0rtt(const EndpointAddr& remote, std::string_view alpn,
                                               std::string_view replay_safe_request);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
+    std::future<EndpointAddr> resolve_async(EndpointId remote) const;
+    std::future<Connection> accept_async();
+    std::future<Connection> connect_async(EndpointAddr remote, std::string alpn);
+    std::future<Connection> connect_async(EndpointId remote, std::string alpn);
+    std::future<std::pair<Connection, Stream>> connect_0rtt_async(EndpointAddr remote, std::string alpn,
+                                                                  std::string replay_safe_request);
+    std::future<void> close_async(uint64_t code = 0, std::string reason = {});
 
 private:
     Connection dial(const EndpointAddr& remote, std::string_view alpn,
                     std::optional<std::string_view> request, bool& queued);
     std::shared_ptr<detail::Socket> socket_;
+};
+
+struct RouterStats {
+    uint64_t accepted = 0;
+    uint64_t completed = 0;
+    uint64_t failed = 0;
+    std::string last_error;
+};
+
+class Router {
+public:
+    using Handler = std::function<void(Connection)>;
+    explicit Router(Endpoint endpoint);
+    Router(const Router&) = delete;
+    Router& operator=(const Router&) = delete;
+    ~Router();
+    Router& accept(std::string alpn, Handler handler);
+    void start(size_t workers = 8);
+    Endpoint endpoint() const;
+    RouterStats stats() const;
+    void shutdown();
+
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
 };
 
 }
