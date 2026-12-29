@@ -42,6 +42,7 @@ struct Traversal {
     uint64_t round_ = 0;
     uint64_t next_round_ = 0;
     uint64_t check_after_ = 0;
+    uint64_t last_recovery_wake_ = 0;
     uint64_t budget_time_ = 0;
     unsigned sent_ = 0;
     bool changed_ = false;

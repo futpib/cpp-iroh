@@ -301,10 +301,12 @@ def main():
         restore(a, b, env, CPP)
         restore(a, b, env, RUST)
         disrupt(a, b, env, RUST, CPP, 0)
-        # Cut before the first 64 KiB window update, with different amounts
-        # of data outstanding when the receiver stops using the direct path.
+        # Vary how much data is outstanding while the receiver sends only ACKs.
         for limit in [32, 48, 64]:
             disrupt(a, b, dict(env, IROH_TEST_EARLY_LOSS="1"), CPP, RUST, limit)
+        # Force the sender to make progress without waiting for a keepalive.
+        for limit in [128, 256]:
+            disrupt(a, b, dict(env, IROH_TEST_SENDER_LOSS="1"), RUST, CPP, limit)
         disrupt(a, b, env, CPP, CPP, 256)
         disrupt(a, b, env, RUST, CPP, 256)
         disrupt(a, b, env, CPP, RUST, 256)

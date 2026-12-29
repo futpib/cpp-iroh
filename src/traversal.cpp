@@ -252,9 +252,28 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
         if (check_after_) next = std::min(next, check_after_);
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
+            if (!direct_ip(p) || !validated(p) || !p->last_packet_received_at) continue;
+            if (usable(p)) {
+                // A full congestion window can leave the next engine wake at
+                // the keepalive deadline. Recheck outstanding data sooner and
+                // let QUIC decide whether to retransmit or probe this path.
+                if (!p->bytes_in_transit || !p->pkt_ctx.pending_first) continue;
+                auto interval = std::max<uint64_t>(250000, 4 * p->smoothed_rtt);
+                auto due = std::max({p->last_packet_received_at, p->last_sent_time, last_recovery_wake_}) + interval;
+                if (due > now) {
+                    next = std::min(next, due);
+                    continue;
+                }
+                auto packet = p->pkt_ctx.pending_first;
+                while (packet && !picoquic_is_packet_ack_eliciting(packet)) packet = packet->packet_next;
+                if (!packet) continue;
+                if (conn_->next_wake_time > now) picoquic_reinsert_by_wake_time(conn_->quic, conn_, now);
+                last_recovery_wake_ = now;
+                next = std::min(next, now + interval);
+                continue;
+            }
             // Start the grace timer when we stop selecting the path. Once
             // traffic moves to the relay there may be no further direct PTO.
-            if (!direct_ip(p) || !validated(p) || usable(p) || !p->last_packet_received_at) continue;
             auto expires = p->last_packet_received_at + std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
             if (now >= expires) picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
             else next = std::min(next, expires);

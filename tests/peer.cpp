@@ -406,6 +406,11 @@ int main(int argc, char** argv) {
             config.datagrams = config.multipath = false;
             ep.set_transport_config(config);
         }
+        if (std::getenv("IROH_TEST_SENDER_LOSS")) {
+            auto config = ep.transport_config();
+            config.keep_alive_ms = 0;
+            ep.set_transport_config(config);
+        }
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) ep.set_cipher_suites({suite(cipher)});
         if (std::getenv("IROH_TEST_BINDING"))
             ep.set_key_exchange(std::getenv("IROH_TEST_CLASSICAL") ? iroh::KeyExchange::x25519_only :
@@ -556,12 +561,14 @@ int main(int argc, char** argv) {
                 before = restore(ep, c, bi, std::string_view(data).substr(offset, 1024));
                 offset += 1024;
             }
+            if (std::getenv("IROH_TEST_SENDER_LOSS")) ep.set_timeout(4000);
             bi.write_all(std::string_view(data).substr(offset));
             bi.finish();
             if (before) {
                 check(first == std::string_view(data).substr(0, 1024));
                 check(bi.read_to_end(data.size()) == std::string_view(data).substr(offset));
             } else check(first + bi.read_to_end(data.size()) == data);
+            if (std::getenv("IROH_TEST_SENDER_LOSS")) ep.set_timeout(12000);
             auto uni = c.open_uni();
             uni.write_all("uni\0stream"sv);
             uni.finish();
