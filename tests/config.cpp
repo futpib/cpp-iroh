@@ -97,6 +97,63 @@ static void credit(iroh::CongestionControl control) {
     d.wait_closed();
 }
 
+static void change_credit() {
+    iroh::Endpoint client({"127.0.0.1", 0}), server({"127.0.0.1", 0});
+    auto initial = server.transport_config();
+    initial.max_bi_streams = initial.max_uni_streams = 0;
+    server.set_transport_config(initial);
+    server.listen({"window"});
+    auto c = client.connect(server.addr(), "window"), d = server.accept();
+    auto bi = c.open_bi_async();
+    auto uni = c.open_uni_async();
+    assert(bi.wait_for(50ms) == std::future_status::timeout);
+    assert(uni.wait_for(50ms) == std::future_status::timeout);
+    d.set_max_concurrent_bi_streams(1);
+    auto first = bi.get();
+    first.write_all("open");
+    auto reader = d.accept_bi();
+    assert(reader.read(4) == "open");
+    assert(uni.wait_for(30ms) == std::future_status::timeout);
+    d.set_max_concurrent_uni_streams(1);
+    auto one = uni.get();
+    d.set_max_concurrent_uni_streams(0);
+    one.write_all("existing");
+    one.finish();
+    assert(d.accept_uni().read_to_end(8) == "existing");
+    auto two = c.open_uni_async();
+    assert(two.wait_for(50ms) == std::future_status::timeout);
+    d.set_max_concurrent_uni_streams(2);
+    auto second = two.get();
+    auto third = c.open_uni();
+    auto fourth = c.open_uni_async();
+    assert(fourth.wait_for(50ms) == std::future_status::timeout);
+    second.write_all("second");
+    second.finish();
+    assert(d.accept_uni().read_to_end(6) == "second");
+    auto next = fourth.get();
+    auto fifth = c.open_uni_async();
+    assert(fifth.wait_for(50ms) == std::future_status::timeout);
+    d.set_max_concurrent_uni_streams(3);
+    auto last = fifth.get();
+    assert(third.id() == second.id() + 4 && next.id() == third.id() + 4 && last.id() == next.id() + 4);
+    rejects([&] { d.set_receive_window(100); });
+    d.set_receive_window(initial.stream_window);
+    assert(d.transport_config().receive_window == initial.stream_window);
+    d.set_receive_window(4 * 1024 * 1024);
+    assert(d.transport_config().max_bi_streams == 1 && d.transport_config().max_uni_streams == 3);
+    assert(server.transport_config() == initial);
+    std::string payload(4 * 1024 * 1024, 'w');
+    auto read = reader.read_to_end_async(payload.size());
+    first.write_all(payload);
+    first.finish();
+    assert(read.get() == payload);
+    reader.finish();
+    assert(first.read_to_end(1).empty());
+    c.close();
+    d.wait_closed();
+    rejects([&] { d.set_max_concurrent_uni_streams(0); });
+}
+
 static void options() {
     iroh::Endpoint client({"127.0.0.1", 0}), server({"127.0.0.1", 0});
     std::string binary("old\0app", 7);
@@ -141,6 +198,7 @@ static void options() {
 }
 
 int main() {
+    change_credit();
     options();
     datagrams();
     credit(iroh::CongestionControl::new_reno);

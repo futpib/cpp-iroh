@@ -1216,6 +1216,15 @@ struct Session {
 
     ~Session() { close(0); }
 
+    void update_credit() {
+        auto c = state->conn;
+        c->local_parameters.initial_max_streams_bidi = state->limits.max_bi_streams;
+        c->local_parameters.initial_max_streams_uni = state->limits.max_uni_streams;
+        c->local_parameters.initial_max_data = state->limits.receive_window;
+        picoquic_reinsert_by_wake_time(c->quic, c, picoquic_current_time());
+        socket->wake();
+    }
+
     uint64_t open(Lock& lock, bool uni) {
         auto until = socket->deadline();
         uint64_t id;
@@ -2035,6 +2044,34 @@ void Connection::abandon_path(uint64_t id) {
     if (picoquic_abandon_path(session_->state->conn, id, 0, picoquic_current_time()))
         throw Error("cannot abandon QUIC path");
     session_->socket->wake();
+}
+
+TransportConfig Connection::transport_config() const {
+    std::lock_guard guard(session_->socket->mutex);
+    return session_->state->limits;
+}
+
+void Connection::set_max_concurrent_bi_streams(uint32_t count) {
+    std::lock_guard guard(session_->socket->mutex);
+    session_->state->check();
+    session_->state->limits.max_bi_streams = count;
+    session_->update_credit();
+}
+
+void Connection::set_max_concurrent_uni_streams(uint32_t count) {
+    std::lock_guard guard(session_->socket->mutex);
+    session_->state->check();
+    session_->state->limits.max_uni_streams = count;
+    session_->update_credit();
+}
+
+void Connection::set_receive_window(size_t bytes) {
+    std::lock_guard guard(session_->socket->mutex);
+    auto& s = *session_->state;
+    s.check();
+    if (bytes < s.limits.stream_window || bytes > (1ULL << 40)) throw Error("invalid receive window");
+    s.limits.receive_window = bytes;
+    session_->update_credit();
 }
 
 Stream Connection::open_bi() {

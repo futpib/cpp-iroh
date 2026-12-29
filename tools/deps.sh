@@ -25,7 +25,7 @@ fetch mbedtls Mbed-TLS/mbedtls 82e69999f91126589a28b70dd75b69fbcabe2711 # 3.6.8
 mkdir -p generated
 mkdir -p quic
 cp picoquic/picoquic/*.[ch] quic/
-patch --silent -d quic -p1 < ../tools/picoquic.patch
+patch --silent --ignore-whitespace --fuzz=0 -d quic -p1 < ../tools/picoquic.patch
 
 cp picotls/include/picotls.h picotls/lib/picotls.c generated/
 patch --silent -d generated -p1 < ../tools/picotls.patch

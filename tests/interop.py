@@ -251,6 +251,10 @@ if __name__ == "__main__":
     binding()
     ciphers()
     datagrams()
+    with patch.dict(os.environ, IROH_TEST_CREDIT="1"):
+        exchange(RUST, CPP, "127.0.0.1")
+        exchange(CPP, RUST, "127.0.0.1")
+        print("Rust opened streams after C++ raised the limit from zero", flush=True)
     with patch.dict(os.environ, IROH_TEST_ALPN_FALLBACK="1", IROH_TEST_BINARY="1"):
         print("Negotiating a binary ALPN as the second choice", flush=True)
         exchange(RUST, CPP, "127.0.0.1")

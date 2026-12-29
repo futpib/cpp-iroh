@@ -384,6 +384,11 @@ int main(int argc, char** argv) {
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
         auto fd = std::getenv("IROH_TEST_CUSTOM_FD");
         auto ep = fd ? iroh::Endpoint::custom_only() : iroh::Endpoint({argv[3], 0});
+        if (std::getenv("IROH_TEST_CREDIT")) {
+            auto config = ep.transport_config();
+            config.max_bi_streams = config.max_uni_streams = 0;
+            ep.set_transport_config(config);
+        }
         if (std::getenv("IROH_TEST_NO_DATAGRAM")) {
             auto config = ep.transport_config();
             config.datagrams = config.multipath = false;
@@ -478,6 +483,12 @@ int main(int argc, char** argv) {
         std::cout << "peer " << c.remote_id().hex() << std::endl;
         check(c.alpn() == alpn);
         check(c.hybrid_key_exchange() != bool(std::getenv("IROH_TEST_CLASSICAL")));
+        if (std::getenv("IROH_TEST_CREDIT")) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            c.set_max_concurrent_bi_streams(1);
+            c.set_max_concurrent_uni_streams(1);
+            c.set_receive_window(1024 * 1024);
+        }
         if (auto cipher = std::getenv("IROH_TEST_CIPHER")) check(c.cipher_suite() == suite(cipher));
         if (std::getenv("IROH_TEST_BINDING")) {
             binding(c, serve);

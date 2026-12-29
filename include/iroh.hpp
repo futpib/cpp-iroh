@@ -298,6 +298,10 @@ public:
     bool resumed() const;
     bool early_data_accepted() const;
     bool multipath() const;
+    TransportConfig transport_config() const;
+    void set_max_concurrent_bi_streams(uint32_t count);
+    void set_max_concurrent_uni_streams(uint32_t count);
+    void set_receive_window(size_t bytes);
     std::vector<Path> paths() const;
     void set_path_policy(PathPolicy policy);
     void prefer_path(uint64_t id);
