@@ -42,6 +42,17 @@ struct Address {
     bool operator==(const Address&) const = default;
 };
 
+struct CustomAddr {
+    uint64_t id;
+    std::string data;
+    std::string text() const;
+    static CustomAddr parse(std::string_view text);
+    std::string bytes() const;
+    static CustomAddr from_bytes(std::string_view bytes);
+    bool operator==(const CustomAddr&) const = default;
+    bool operator<(const CustomAddr& other) const;
+};
+
 struct RelayConfig {
     std::string url;
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
@@ -61,13 +72,18 @@ struct Path {
     uint64_t congestion_window = 0;
     uint64_t bytes_in_flight = 0;
     uint64_t bytes_lost = 0;
+    std::optional<CustomAddr> custom{};
+    std::optional<CustomAddr> local_custom{};
     bool is_relay() const { return !relay.empty(); }
+    bool is_custom() const { return custom.has_value(); }
+    bool is_ip() const { return !is_custom() && !is_relay(); }
 };
 
 struct EndpointAddr {
     EndpointId id;
     std::vector<Address> addresses;
     std::vector<std::string> relays;
+    std::vector<CustomAddr> custom{};
     bool operator==(const EndpointAddr&) const = default;
     std::string ticket() const;
     static EndpointAddr parse(std::string_view ticket);
@@ -78,7 +94,31 @@ struct Socket;
 struct Session;
 struct Flow;
 struct Subscription;
+struct CustomPort;
 }
+
+struct CustomPacket {
+    CustomAddr peer;
+    std::string data;
+};
+
+struct CustomTransportStats {
+    uint64_t incoming_dropped = 0, outgoing_dropped = 0;
+};
+
+class CustomTransport {
+public:
+    CustomAddr local_addr() const;
+    CustomPacket take_packet();
+    std::optional<CustomPacket> try_take_packet();
+    bool deliver(const CustomAddr& source, std::string_view packet);
+    CustomTransportStats stats() const;
+
+private:
+    friend class Endpoint;
+    explicit CustomTransport(std::shared_ptr<detail::CustomPort> port);
+    std::shared_ptr<detail::CustomPort> port_;
+};
 
 struct ConnectionStats {
     uint64_t packets_sent = 0, packets_received = 0, retransmissions = 0;
@@ -90,6 +130,7 @@ struct EndpointMetrics {
     uint64_t incoming = 0, outgoing = 0, closed = 0, handshake_failures = 0;
     uint64_t udp_bytes_sent = 0, udp_bytes_received = 0;
     uint64_t relay_bytes_queued = 0, relay_bytes_received = 0;
+    uint64_t custom_bytes_queued = 0, custom_bytes_received = 0;
     uint64_t network_changes = 0;
 };
 
@@ -199,6 +240,7 @@ public:
     void prefer_path(uint64_t id);
     void wait_direct();
     void open_path(const Address& remote, std::optional<Address> local = std::nullopt);
+    void open_path(const CustomAddr& remote);
     void abandon_path(uint64_t id);
     Stream open_bi();
     Stream open_uni();
@@ -272,6 +314,8 @@ class Endpoint {
 public:
     // The seed is the same 32 bytes used by iroh::SecretKey::from_bytes.
     explicit Endpoint(Address bind, std::optional<Seed> seed = std::nullopt);
+    static Endpoint custom_only(std::optional<Seed> seed = std::nullopt);
+    CustomTransport add_custom_transport(CustomAddr local);
     EndpointId id() const;
     Address local_addr() const;
     Address bind_addr(Address address);
@@ -321,6 +365,7 @@ public:
     std::future<void> close_async(uint64_t code = 0, std::string reason = {});
 
 private:
+    explicit Endpoint(std::shared_ptr<detail::Socket> socket);
     Connection dial(const EndpointAddr& remote, std::string_view alpn,
                     std::optional<std::string_view> request, bool& queued);
     std::shared_ptr<detail::Socket> socket_;

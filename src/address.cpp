@@ -51,7 +51,7 @@ void validate(const EndpointId& id) {
 }
 
 // Postcard uses unsigned LEB128 for enum indices, lengths and ports.
-void number(std::string& dst, size_t n) {
+void number(std::string& dst, uint64_t n) {
     while (n >= 128) {
         dst += char(128 | (n & 127));
         n >>= 7;
@@ -69,12 +69,13 @@ struct Reader {
         return part;
     }
 
-    unsigned number() {
-        unsigned n = 0;
-        for (int shift = 0; shift <= 14; shift += 7) {
+    uint64_t number(uint64_t limit = 65535) {
+        uint64_t n = 0;
+        for (int shift = 0; shift <= 63; shift += 7) {
             uint8_t byte = take(1)[0];
-            n |= unsigned(byte & 127) << shift;
-            if (n > 65535 || (shift && !byte)) break;
+            if (shift == 63 && byte > 1) break;
+            n |= uint64_t(byte & 127) << shift;
+            if (n > limit || (shift && !byte)) break;
             if (!(byte & 128)) return n;
         }
         throw Error("invalid ticket integer");
@@ -141,11 +142,67 @@ EndpointId EndpointId::parse(std::string_view text) {
     return id;
 }
 
+bool CustomAddr::operator<(const CustomAddr& other) const {
+    if (id != other.id) return id < other.id;
+    // Rust derives Ord for its inline (length, bytes) and heap variants.
+    if ((data.size() <= 30 || other.data.size() <= 30) && data.size() != other.data.size())
+        return data.size() < other.data.size();
+    return data < other.data;
+}
+
+std::string CustomAddr::text() const {
+    std::string out;
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        auto nibble = (id >> shift) & 15;
+        if (!out.empty() || nibble || !shift) out += hex_digits[nibble];
+    }
+    out += '_';
+    for (uint8_t byte : data) {
+        out += hex_digits[byte >> 4];
+        out += hex_digits[byte & 15];
+    }
+    return out;
+}
+
+CustomAddr CustomAddr::parse(std::string_view text) {
+    auto sep = text.find('_');
+    if (!sep || sep == std::string_view::npos || (text.size() - sep) % 2 != 1)
+        throw Error("invalid custom address");
+    CustomAddr addr{};
+    for (char c : text.substr(0, sep)) {
+        if (c >= 'A' && c <= 'F') c += 'a' - 'A';
+        auto digit = hex_digits.find(c);
+        if (digit > 15 || addr.id > UINT64_MAX / 16) throw Error("invalid custom transport ID");
+        addr.id = (addr.id << 4) | digit;
+    }
+    for (size_t i = sep + 1; i < text.size(); i += 2) {
+        auto hi = hex_digits.find(text[i]), lo = hex_digits.find(text[i + 1]);
+        if (hi > 15 || lo > 15) throw Error("invalid custom address data");
+        addr.data += char((hi << 4) | lo);
+    }
+    return addr;
+}
+
+std::string CustomAddr::bytes() const {
+    std::string out;
+    for (int i = 0; i < 64; i += 8) out += char(id >> i);
+    return out + data;
+}
+
+CustomAddr CustomAddr::from_bytes(std::string_view bytes) {
+    if (bytes.size() < 8) throw Error("truncated custom address");
+    CustomAddr addr{0, std::string(bytes.substr(8))};
+    for (int i = 0; i < 8; ++i) addr.id |= uint64_t(uint8_t(bytes[i])) << (i * 8);
+    return addr;
+}
+
 std::string EndpointAddr::ticket() const {
     validate(id);
-    if (addresses.size() + relays.size() > 65535) throw Error("too many addresses");
+    if (addresses.size() + relays.size() + custom.size() > 65535) throw Error("too many addresses");
     auto urls = relays;
     canonicalize(urls);
+    auto extra = custom;
+    canonicalize(extra);
     std::vector<Ip> ips;
     for (const auto& address : addresses) {
         Ip ip{address.ip.contains(':') ? AF_INET6 : AF_INET, {}, address.port};
@@ -156,7 +213,7 @@ std::string EndpointAddr::ticket() const {
     canonicalize(ips);
     std::string raw(1, '\0');
     raw.append(reinterpret_cast<const char*>(id.bytes.data()), 32);
-    number(raw, urls.size() + ips.size());
+    number(raw, urls.size() + ips.size() + extra.size());
     for (const auto& url : urls) {
         check_url(url);
         number(raw, 0);
@@ -169,6 +226,13 @@ std::string EndpointAddr::ticket() const {
         number(raw, ip.family == AF_INET ? 0 : 1);
         raw.append(reinterpret_cast<const char*>(ip.bytes.data()), ip.family == AF_INET ? 4 : 16);
         number(raw, ip.port);
+    }
+    for (const auto& address : extra) {
+        number(raw, 2);
+        number(raw, address.id);
+        number(raw, address.data.size());
+        if (raw.size() + address.data.size() > max_ticket) throw Error("ticket too large");
+        raw += address.data;
     }
     if (raw.size() > max_ticket) throw Error("ticket too large");
     return "endpoint" + base32(raw);
@@ -198,6 +262,9 @@ EndpointAddr EndpointAddr::parse(std::string_view ticket) {
             if (!inet_ntop(family ? AF_INET6 : AF_INET, bytes.data(), ip, sizeof(ip)))
                 throw Error("invalid IP address");
             addr.addresses.push_back({ip, uint16_t(r.number())});
+        } else if (kind == 2) {
+            auto id = r.number(UINT64_MAX);
+            addr.custom.push_back({id, std::string(r.take(r.number()))});
         } else {
             throw Error("unsupported ticket transport");
         }

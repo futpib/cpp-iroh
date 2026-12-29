@@ -106,7 +106,8 @@ void Observers::update(Event event, std::vector<Path> current) {
         auto it = find(last, p.id);
         if (it == last.end()) event.kind = EventKind::path_opened;
         else if (it->selected != p.selected || it->remote != p.remote ||
-                 it->relay != p.relay || it->local != p.local)
+                 it->relay != p.relay || it->local != p.local ||
+                 it->custom != p.custom || it->local_custom != p.local_custom)
             event.kind = EventKind::path_changed;
         else continue;
         event.path = p;

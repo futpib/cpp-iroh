@@ -3,6 +3,7 @@
 #include "traversal.hpp"
 #include "relay_link.hpp"
 #include "monitor.hpp"
+#include "custom.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -82,6 +83,8 @@ struct State {
     Traversal traversal;
     std::optional<size_t> relay_index;
     std::vector<size_t> relay_choices;
+    std::deque<CustomAddr> custom_choices;
+    uint64_t custom_at = 0;
     uint64_t backup_at = 0;
     std::string alpn;
     bool client = false;
@@ -214,6 +217,7 @@ struct Socket {
     uint64_t refresh_at = 0;
     UdpPort* receiving = nullptr;
     NetAddr relay_local{{"fd69:726f:6800::", 1}};
+    NetAddr custom_local{{"fd69:726f:6801::", 1}};
     Fd wake_read, wake_write;
     std::mutex mutex, shutdown_mutex;
     std::condition_variable changed;
@@ -232,6 +236,14 @@ struct Socket {
     std::vector<std::unique_ptr<RelayLink>> links;
     std::map<uint16_t, RelayPeer> relay_peers;
     std::map<std::array<uint8_t, 32>, uint16_t> relay_ports;
+    struct CustomPeer {
+        CustomAddr address;
+        CustomPort* port;
+        bool retained = false;
+    };
+    std::map<uint64_t, std::shared_ptr<CustomPort>> transports;
+    std::map<uint16_t, CustomPeer> custom_peers;
+    std::map<CustomAddr, uint16_t> custom_ports;
     uint16_t next_port = 10240;
     std::vector<std::string> protocols;
     std::optional<EndpointId> pin;
@@ -245,9 +257,9 @@ struct Socket {
     std::deque<std::shared_ptr<State>> pending;
     std::unique_ptr<picoquic_quic_t, decltype(&picoquic_free)> engine;
 
-    Socket(Address addr, std::optional<Seed>& seed)
+    Socket(std::optional<Address> addr, std::optional<Seed>& seed)
         : identity(seed), engine(create_quic(event, this), picoquic_free) {
-        add_bind(addr);
+        if (addr) add_bind(*addr);
         int pipe[2];
         if (pipe2(pipe, O_CLOEXEC | O_NONBLOCK)) io_error("pipe");
         wake_read.value = pipe[0];
@@ -292,6 +304,7 @@ struct Socket {
             wake();
         }
         worker.join();
+        for (auto& [id, port] : transports) port->close();
     }
 
     void close(uint64_t code, std::string_view reason) {
@@ -318,6 +331,7 @@ struct Socket {
         worker.join();
         lock.lock();
         engine.reset();
+        for (auto& [id, port] : transports) port->close();
         tickets.clear();
         for (auto& port : sockets.ports) port->fd.reset();
         monitor.fd.reset();
@@ -546,9 +560,15 @@ struct Socket {
     // A synthetic address represents the remote endpoint, so a change of
     // WebSocket leaves QUIC's validated relay path and packet numbers intact.
     RelayPeer* relay_peer(const sockaddr* a) {
-        if (!synthetic(a)) return nullptr;
+        if (!relay_address(a)) return nullptr;
         auto p = relay_peers.find(ntohs(reinterpret_cast<const sockaddr_in6*>(a)->sin6_port));
         return p == relay_peers.end() ? nullptr : &p->second;
+    }
+
+    CustomPeer* custom_peer(const sockaddr* a) {
+        if (!custom_address(a)) return nullptr;
+        auto p = custom_peers.find(ntohs(reinterpret_cast<const sockaddr_in6*>(a)->sin6_port));
+        return p == custom_peers.end() ? nullptr : &p->second;
     }
 
     // Keep labels used by any live, handshaking or draining QUIC path. Pending
@@ -556,6 +576,7 @@ struct Socket {
     void reclaim_labels() {
         auto retain = [&](const sockaddr_storage& addr) {
             if (auto peer = relay_peer(reinterpret_cast<const sockaddr*>(&addr))) peer->retained = true;
+            if (auto peer = custom_peer(reinterpret_cast<const sockaddr*>(&addr))) peer->retained = true;
         };
         auto retain_packets = [&](picoquic_stateless_packet_t* packets) {
             for (auto p = packets; p; p = p->next_packet) retain(p->addr_to);
@@ -575,6 +596,38 @@ struct Socket {
                 it = relay_peers.erase(it);
             }
         }
+        for (auto it = custom_peers.begin(); it != custom_peers.end();) {
+            if (it->second.retained) {
+                it->second.retained = false;
+                ++it;
+            } else {
+                custom_ports.erase(it->second.address);
+                it = custom_peers.erase(it);
+            }
+        }
+    }
+
+    uint16_t allocate_port() {
+        uint16_t key;
+        do {
+            key = next_port;
+            next_port = key == UINT16_MAX ? 10240 : uint16_t(key + 1);
+        } while (picoquic_check_port_blocked(key) || relay_peers.contains(key) || custom_peers.contains(key));
+        return key;
+    }
+
+    std::optional<NetAddr> label(const CustomAddr& address) {
+        auto port = transports.find(address.id);
+        if (port == transports.end() || address == port->second->local || address.data.size() > 65535)
+            return std::nullopt;
+        auto known = custom_ports.find(address);
+        if (known != custom_ports.end()) return NetAddr({"fd69:726f:6801::", known->second});
+        if (custom_peers.size() >= 4096) reclaim_labels();
+        if (custom_peers.size() >= 4096) return std::nullopt;
+        auto key = allocate_port();
+        custom_peers.emplace(key, CustomPeer{address, port->second.get()});
+        custom_ports[address] = key;
+        return NetAddr({"fd69:726f:6801::", key});
     }
 
     std::optional<NetAddr> label(const EndpointId& id, size_t index) {
@@ -588,11 +641,7 @@ struct Socket {
         if (relay_peers.size() >= limit) return std::nullopt;
         // Synthetic relay addresses pass through the same inbound port
         // checks as UDP addresses. Never assign a reserved source port.
-        uint16_t key;
-        do {
-            key = next_port;
-            next_port = key == UINT16_MAX ? 10240 : uint16_t(key + 1);
-        } while (picoquic_check_port_blocked(key) || relay_peers.contains(key));
+        auto key = allocate_port();
         relay_peers[key] = {id, index};
         relay_ports[id.bytes] = key;
         return NetAddr({"fd69:726f:6800::", key});
@@ -623,6 +672,7 @@ struct Socket {
         EndpointAddr result;
         result.id = identity.id;
         if (links.empty() || automatic) result.addresses = advertised();
+        for (auto& [id, port] : transports) result.custom.push_back(port->local);
         for (auto& link : links)
             if (link->online()) result.relays.push_back(link->url());
         return result;
@@ -639,7 +689,10 @@ struct Socket {
             auto peer = reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr);
             if (auto route = relay_peer(peer))
                 info.relay = links[state.relay_index.value_or(route->index)]->url();
-            else {
+            else if (auto route = custom_peer(peer)) {
+                info.custom = route->address;
+                info.local_custom = route->port->local;
+            } else {
                 info.remote = NetAddr::decode(peer);
                 info.local = NetAddr::decode(reinterpret_cast<sockaddr*>(&p->first_tuple->local_addr));
             }
@@ -744,6 +797,19 @@ struct Socket {
             receive_udp(*receiving, buf);
         }
         receiving = nullptr;
+        for (auto& [id, port] : transports) {
+            for (unsigned i = 0; i < 64; ++i) {
+                auto packet = port->receive();
+                if (!packet) break;
+                if (i == 63) wake();
+                auto from = label(packet->peer);
+                if (!from) continue;
+                metrics.custom_bytes_received += packet->data.size();
+                auto bytes = reinterpret_cast<uint8_t*>(packet->data.data());
+                picoquic_incoming_packet(engine.get(), bytes, packet->data.size(), from->ptr(),
+                                         custom_local.ptr(), 0, 0, picoquic_current_time());
+            }
+        }
         for (size_t index = 0; index < links.size(); ++index) {
             for (unsigned i = 0; i < 64; ++i) {
                 EndpointId peer;
@@ -783,6 +849,11 @@ struct Socket {
                                                    &n, &to.storage, &from.storage, &index, nullptr, &c);
             if (rc || !n) return;
             if (synthetic(to.ptr())) {
+                if (auto peer = custom_peer(to.ptr())) {
+                    if (peer->port->send(peer->address, {reinterpret_cast<const char*>(buf), n}))
+                        metrics.custom_bytes_queued += n;
+                    continue;
+                }
                 if (auto peer = relay_peer(to.ptr())) {
                     size_t link = peer->index;
                     if (auto it = sessions.find(c); it != sessions.end()) {
@@ -826,11 +897,35 @@ struct Socket {
         wake();
     }
 
+    int open_custom(State& s, const CustomAddr& remote, uint64_t t) {
+        if (!s.client || !s.conn->is_multipath_enabled) return -1;
+        auto to = label(remote);
+        if (!to) return -1;
+        for (int i = 0; i < s.conn->nb_paths; ++i) {
+            auto p = s.conn->path[i];
+            if (!p->path_is_demoted && !p->is_abandon_requested &&
+                to->matches(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr))) return 0;
+        }
+        auto rc = picoquic_probe_new_path(s.conn, to->ptr(), custom_local.ptr(), t);
+        if (!rc) picoquic_reinsert_by_wake_time(s.conn->quic, s.conn, t);
+        return rc;
+    }
+
+    uint64_t try_custom(State& s, uint64_t t) {
+        if (s.custom_choices.empty() || !s.conn->is_multipath_enabled) return UINT64_MAX;
+        if (t < s.custom_at) return s.custom_at;
+        auto rc = open_custom(s, s.custom_choices.front(), t);
+        if (rc != PICOQUIC_ERROR_PATH_CID_BLOCKED && rc != PICOQUIC_ERROR_PATH_ID_BLOCKED)
+            s.custom_choices.pop_front();
+        s.custom_at = t + (rc ? 250000 : 50000);
+        return s.custom_choices.empty() ? UINT64_MAX : s.custom_at;
+    }
+
     uint64_t open_backup(State& s, uint64_t t) {
         if (!s.client || !s.conn->is_multipath_enabled || s.relay_choices.empty()) return UINT64_MAX;
         for (int i = 0; i < s.conn->nb_paths; ++i) {
             auto p = s.conn->path[i];
-            if (!p->path_is_demoted && synthetic(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr)))
+            if (!p->path_is_demoted && relay_address(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr)))
                 return UINT64_MAX;
         }
         if (t < s.backup_at) return s.backup_at;
@@ -885,6 +980,7 @@ struct Socket {
                         if (!s->ready || s->closed) continue;
                         auto t = picoquic_current_time();
                         next_probe = std::min(next_probe, open_backup(*s, t));
+                        next_probe = std::min(next_probe, try_custom(*s, t));
                         bool online = s->relay_index && links[*s->relay_index]->online();
                         next_probe = std::min(next_probe, s->traversal.drive(routes, t, online));
                     }
@@ -914,6 +1010,7 @@ struct Socket {
             failure = e.what();
             closing = true;
             observers.close();
+            for (auto& [id, port] : transports) port->close();
             changed.notify_all();
         }
     }
@@ -1002,6 +1099,23 @@ Connection authorize(Connection c, const detail::Hooks& hooks) {
 Endpoint::Endpoint(Address bind, std::optional<Seed> seed)
     : socket_(std::make_shared<detail::Socket>(std::move(bind), seed)) {}
 
+Endpoint::Endpoint(std::shared_ptr<detail::Socket> socket) : socket_(std::move(socket)) {}
+
+Endpoint Endpoint::custom_only(std::optional<Seed> seed) {
+    return Endpoint(std::make_shared<detail::Socket>(std::nullopt, seed));
+}
+
+CustomTransport Endpoint::add_custom_transport(CustomAddr local) {
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    if (local.data.size() > 65535) throw Error("custom address too long");
+    if (socket_->transports.contains(local.id)) throw Error("duplicate custom transport ID");
+    auto port = std::make_shared<detail::CustomPort>(std::move(local), socket_->timeout, socket_->wake_write.value);
+    socket_->transports.emplace(port->local.id, port);
+    socket_->wake();
+    return CustomTransport(std::move(port));
+}
+
 void Endpoint::close(uint64_t code, std::string_view reason) { socket_->close(code, reason); }
 
 bool Endpoint::is_closed() const {
@@ -1012,6 +1126,7 @@ bool Endpoint::is_closed() const {
 EndpointId Endpoint::id() const { return socket_->identity.id; }
 Address Endpoint::local_addr() const {
     std::lock_guard guard(socket_->mutex);
+    if (socket_->sockets.ports.empty()) throw Error("no bound UDP socket");
     return socket_->sockets.ports.front()->bound;
 }
 
@@ -1288,7 +1403,7 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         sock.ensure_open();
     }
     std::optional<EndpointAddr> found;
-    if (requested.addresses.empty() && requested.relays.empty() && sock.directory) {
+    if (requested.addresses.empty() && requested.relays.empty() && requested.custom.empty() && sock.directory) {
         lock.unlock();
         found = resolve(requested.id);
         lock.lock();
@@ -1299,6 +1414,7 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         detail::NetAddr addr;
         std::optional<size_t> relay;
         detail::UdpPort* port = nullptr;
+        const CustomAddr* custom = nullptr;
     };
     std::vector<Target> targets;
     if (sock.links.empty() || sock.automatic) {
@@ -1310,6 +1426,11 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
                 if (port->local.storage.ss_family == target.storage.ss_family)
                     targets.push_back({target, std::nullopt, port.get()});
         }
+    }
+    for (auto& a : remote.custom) {
+        auto it = sock.transports.find(a.id);
+        if (it != sock.transports.end() && it->second->local != a && a.data.size() <= 65535)
+            targets.push_back({{}, std::nullopt, nullptr, &a});
     }
     std::vector<size_t> choices;
     for (size_t i = 0; i < sock.links.size(); ++i) {
@@ -1323,13 +1444,17 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
     for (auto i : choices)
         if (sock.links[i]->online()) targets.push_back({{}, i});
     if (targets.empty() && !choices.empty()) targets.push_back({{}, choices.front()});
-    if (targets.empty()) throw Error("no compatible direct address or trusted relay");
+    if (targets.empty()) throw Error("no compatible direct address or trusted relay or custom transport");
     auto deadline = sock.deadline();
     auto remaining = targets.size();
     for (auto& target : targets) {
         if (target.relay) {
             auto route = sock.label(remote.id, *target.relay);
             if (!route) throw Error("too many active relay peers");
+            target.addr = *route;
+        } else if (target.custom) {
+            auto route = sock.label(*target.custom);
+            if (!route) throw Error("cannot route to custom transport peer");
             target.addr = *route;
         }
         auto start = detail::Clock::now();
@@ -1342,8 +1467,15 @@ Connection Endpoint::dial(const EndpointAddr& requested, std::string_view alpn,
         s->auth.expected = remote.id;
         s->relay_index = target.relay;
         s->relay_choices = choices;
+        for (auto& option : targets) {
+            if (option.custom && option.custom != target.custom)
+                s->custom_choices.push_back(*option.custom);
+            if (s->custom_choices.size() >= 4) break;
+        }
         s->alpn = std::string(alpn);
-        picoquic_set_local_addr(c, target.relay ? sock.relay_local.ptr() : target.port->local.ptr());
+        auto local = target.relay ? sock.relay_local.ptr() :
+                     target.custom ? sock.custom_local.ptr() : target.port->local.ptr();
+        picoquic_set_local_addr(c, local);
         std::shared_ptr<detail::Session> session;
         try {
             queued = false;
@@ -1474,6 +1606,24 @@ void Connection::open_path(const Address& remote, std::optional<Address> local) 
         }
         if (rc != PICOQUIC_ERROR_PATH_CID_BLOCKED && rc != PICOQUIC_ERROR_PATH_ID_BLOCKED)
             throw Error("cannot open QUIC path");
+        sock.wait(lock, until);
+    }
+}
+
+void Connection::open_path(const CustomAddr& remote) {
+    auto& sock = *session_->socket;
+    detail::Lock lock(sock.mutex);
+    auto& s = *session_->state;
+    auto until = sock.deadline();
+    for (;;) {
+        s.check();
+        auto rc = sock.open_custom(s, remote, picoquic_current_time());
+        if (!rc) {
+            sock.wake();
+            return;
+        }
+        if (rc != PICOQUIC_ERROR_PATH_CID_BLOCKED && rc != PICOQUIC_ERROR_PATH_ID_BLOCKED)
+            throw Error("cannot open custom QUIC path");
         sock.wait(lock, until);
     }
 }

@@ -23,7 +23,11 @@ bool usable(picoquic_path_t* p) {
 }
 
 bool relayed(picoquic_path_t* p) {
-    return synthetic(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr));
+    return relay_address(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr));
+}
+
+bool direct_ip(picoquic_path_t* p) {
+    return !synthetic(reinterpret_cast<sockaddr*>(&p->first_tuple->peer_addr));
 }
 
 }
@@ -189,7 +193,7 @@ void Traversal::probe(uint64_t path, const uint8_t* bytes, size_t size, const so
 
 bool Traversal::has_direct() const {
     for (int i = 0; i < conn_->nb_paths; ++i)
-        if (usable(conn_->path[i]) && !relayed(conn_->path[i])) return true;
+        if (usable(conn_->path[i]) && direct_ip(conn_->path[i])) return true;
     return false;
 }
 
@@ -248,7 +252,7 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
         if (check_after_) next = std::min(next, check_after_);
         for (int i = 0; i < conn_->nb_paths; ++i) {
             auto p = conn_->path[i];
-            if (relayed(p) || !validated(p) || p->nb_retransmit < 3 || !p->last_packet_received_at) continue;
+            if (!direct_ip(p) || !validated(p) || p->nb_retransmit < 3 || !p->last_packet_received_at) continue;
             auto expires = p->last_packet_received_at + std::max<uint64_t>(1000000, 8 * p->smoothed_rtt);
             if (now >= expires) picoquic_abandon_path(conn_, p->unique_path_id, 0, now);
             else next = std::min(next, expires);
@@ -259,13 +263,14 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
     picoquic_path_t* selected = nullptr;
     picoquic_path_t* best = nullptr;
     picoquic_path_t* previous = nullptr;
-    bool direct = false, found = false;
+    bool ip = false, custom = false, found = false;
     for (int i = 0; i < conn_->nb_paths; ++i) {
         auto path = conn_->path[i];
         if (!validated(path)) continue;
         if (preferred == path->unique_path_id) found = true;
         if (!usable(path) || (relayed(path) && !relay_online)) continue;
-        if (!relayed(path)) direct = true;
+        if (direct_ip(path)) ip = true;
+        else if (!relayed(path)) custom = true;
         if (preferred == path->unique_path_id) selected = path;
         if (fastest == path->unique_path_id) previous = path;
         if (!best || path->smoothed_rtt < best->smoothed_rtt) best = path;
@@ -281,7 +286,7 @@ uint64_t Traversal::prefer_direct(uint64_t now, bool relay_online) {
         auto path = conn_->path[i];
         if (!validated(path)) continue;
         bool backup = selected ? selected != path :
-            (policy == PathPolicy::prefer_direct && direct && relayed(path));
+            (policy == PathPolicy::prefer_direct && (ip ? !direct_ip(path) : custom && relayed(path)));
         if (backup != bool(path->path_is_backup))
             picoquic_set_path_status(conn_, path->unique_path_id,
                                      backup ? picoquic_path_status_backup : picoquic_path_status_available);

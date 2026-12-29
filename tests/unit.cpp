@@ -24,6 +24,18 @@ int main() {
     assert(b.addresses.size() == 2 && b.addresses[0].ip == "127.0.0.1");
     assert(b.addresses[0].port == 4242 && b.addresses[1].port == 65535);
     assert(b.relays == a.relays);
+    auto address = iroh::CustomAddr::parse("ffffffffffffffff_00ff80");
+    assert(address.text() == "ffffffffffffffff_00ff80" && address.id == UINT64_MAX);
+    assert(iroh::CustomAddr::from_bytes(address.bytes()) == address);
+    assert(iroh::CustomAddr::parse("0_").data.empty());
+    assert(iroh::CustomAddr::parse("42_").bytes().at(0) == 66);
+    rejects([] { iroh::CustomAddr::parse("1_0"); });
+    rejects([] { iroh::CustomAddr::parse("10000000000000000_"); });
+    rejects([] { iroh::CustomAddr::parse("1_hh"); });
+    rejects([] { iroh::CustomAddr::from_bytes("0"); });
+    a.custom = {address, {0, ""}, address, {0, std::string(127, 'x')}};
+    auto extra = iroh::EndpointAddr::parse(a.ticket());
+    assert(extra.ticket() == a.ticket() && extra.custom.size() == 3 && extra.custom.back() == address);
     for (size_t i = 0; i < ticket.size(); ++i)
         rejects([&] { iroh::EndpointAddr::parse(ticket.substr(0, i)); });
     rejects([&] { iroh::EndpointAddr::parse(ticket + "a"); });

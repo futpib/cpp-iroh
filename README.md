@@ -152,6 +152,25 @@ Automatic mode negotiates Iroh's QUIC NAT traversal extension. Authenticated pee
 
 To discover a mapped UDP address, pass the relay's QUIC address discovery port in the third field of `RelayConfig`. For example, `ep.set_relays({{"https://relay.example.org/", "/etc/ssl/certs/ca-certificates.crt", 7842}})` runs Iroh QAD over the endpoint socket and verifies the relay name and certificate. `ep.observed_addr()` returns the latest mapping, if available. The endpoint refreshes it periodically and includes it in `ep.addr()` and NAT traversal. On Linux the endpoint subscribes to changes in addresses, routes and links. It refreshes mappings, pings relays and retries direct paths after a change. `ep.network_monitoring()` reports whether this subscription is active. Use `ep.network_change()` to trigger the same checks manually, for example when the NAT changes without a local network event. If the mapping changes and a validated relay is online, active connections retire the old direct path and negotiate a new one. Omit the port to disable discovery. The relay's TCP and UDP addresses must use the same IP and the endpoint socket must match its address family.
 
+## Custom transports
+
+Attach a packet transport to a normal endpoint or create an endpoint with no IP sockets.
+
+```cpp
+auto ep = iroh::Endpoint::custom_only();
+auto link = ep.add_custom_transport({0x8100, "local"});
+ep.listen({"example/1"});
+auto ticket = ep.addr().ticket();
+```
+
+Run the adapter alongside calls to `accept` and `connect`. Forward each `link.take_packet()` to its `peer` using your own datagram service. Feed each received packet into `link.deliver(source, bytes)`. Preserve packet boundaries and source addresses. Application data still travels in authenticated QUIC streams and datagrams. The [native test](tests/custom.cpp) bridges two endpoints in memory. The [C++](tests/peer.cpp) and [Rust](tests/reference/src/custom.rs) peers use a Unix datagram socket pair.
+
+Register one local address per transport ID. IDs are unsigned 64-bit numbers and data is an opaque byte string. Tickets and `addr=` TXT records support custom addresses. `CustomAddr::text()` uses lowercase hex, while `bytes()` prefixes the data with a little-endian ID. Publishing with `PublishMode::all` includes these addresses. Relay-only publication omits them.
+
+The adapter queues hold up to 2048 packets and 2 MiB each. `deliver` returns false if the input queue is full. Inspect `link.stats()` for drops. `take_packet()` uses the endpoint timeout at registration and throws `iroh::Closed` after shutdown and queue drain. `try_take_packet()` provides a nonblocking alternative. Close the endpoint before joining adapter threads.
+
+Dialing tries IP, matching custom addresses, then trusted relays. With multipath, the client can validate up to four additional custom destinations from a ticket. Use `c.open_path(custom_address)` for an explicit probe. Inspect `path.is_custom()`, `path.custom` and `path.local_custom`. The default path preference is IP, then custom, then relay.
+
 ## Multiple sockets and migration
 
 Call `ep.bind_addr({"::1", 0})` on an IPv4 endpoint to add IPv6. Each bind returns its actual local address. `ep.local_addr()` returns the first socket and `ep.bound_sockets()` lists all sockets. Specific binds are included in tickets. Wildcard binds such as `0.0.0.0` and `::` can share the same port and are omitted from tickets. Address discovery uses the first socket matching the relay's IP family.
@@ -181,7 +200,7 @@ A sticky stream uses only that path, including for retransmissions. If the path 
 - Choose the same ALPN on both sides (1–255 opaque bytes, including embedded NULs). Streams carry arbitrary binary data. Call `finish()` to send FIN. `read()` returns an empty string at FIN. The datagram payload limit is 1150 bytes or less if constrained by the peer.
 - One QUIC worker per endpoint and a separate WebSocket worker for each configured relay. Copies of handles share state. Different connections and streams can be used concurrently. Serialize reads with other reads and writes with other writes on the same stream. Closing immediately after writing can discard queued data. Use a request/response protocol or let the recipient close after reading.
 - Calls throw `iroh::Error`, including `iroh::Timeout` and `iroh::Closed`. The default wait is 10 seconds. Change it with `ep.set_timeout(milliseconds)`. Use bounded reads and discard the connection on a failed transfer.
-- This is an experimental transport subset. Blobs, gossip and docs are separate protocols. Tickets preserve relay URLs and support IP addresses. Custom transports are rejected.
+- This library implements the Iroh endpoint transport. Blobs, gossip and docs are separate application protocols. Interoperability testing covers the listed features on x86-64 Linux. Other platforms and public network conditions remain unverified.
 
 ## Verification
 

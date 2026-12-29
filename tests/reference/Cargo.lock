@@ -1509,9 +1509,12 @@ name = "iroh-reference"
 version = "0.1.0"
 dependencies = [
  "iroh",
+ "iroh-base",
  "iroh-dns",
  "iroh-relay",
  "iroh-tickets",
+ "n0-watcher",
+ "noq-udp",
  "rcgen",
  "rustls",
  "tokio",

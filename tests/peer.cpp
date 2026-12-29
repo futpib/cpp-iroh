@@ -2,6 +2,7 @@
 #include <iostream>
 #include <cstdlib>
 #include <mutex>
+#include <sys/socket.h>
 #include <thread>
 
 using namespace std::string_view_literals;
@@ -10,7 +11,54 @@ static void check(bool ok) {
     if (!ok) throw iroh::Error("interop check failed");
 }
 
+struct CustomPair {
+    iroh::Endpoint endpoint;
+    int fd;
+    iroh::CustomAddr peer;
+    iroh::CustomTransport link;
+    std::thread tx, rx;
+
+    CustomPair(iroh::Endpoint ep, int fd, bool server)
+        : endpoint(ep), fd(fd), peer{0x8100, server ? "client" : "server"},
+          link(ep.add_custom_transport({0x8100, server ? "server" : "client"})),
+          tx([this] { send_packets(); }), rx([this] { receive_packets(); }) {}
+
+    void send_packets() {
+        try {
+            for (;;) {
+                auto packet = link.take_packet();
+                check(packet.peer == peer);
+                if (send(fd, packet.data.data(), packet.data.size(), MSG_NOSIGNAL) < 0) return;
+            }
+        } catch (const iroh::Closed&) {}
+    }
+
+    void receive_packets() {
+        try {
+            char packet[65536];
+            for (;;) {
+                auto n = recv(fd, packet, sizeof(packet), 0);
+                if (n <= 0) return;
+                check(link.deliver(peer, {packet, size_t(n)}));
+            }
+        } catch (const iroh::Closed&) {}
+    }
+
+    ~CustomPair() {
+        endpoint.close();
+        shutdown(fd, SHUT_RDWR);
+        tx.join();
+        rx.join();
+    }
+};
+
 static void check_transfer(iroh::Connection& c, std::optional<iroh::Path> before = std::nullopt) {
+    if (std::getenv("IROH_TEST_CUSTOM_FD")) {
+        auto paths = c.paths();
+        check(paths.size() == 1 && paths[0].is_custom() && paths[0].selected);
+        check(paths[0].bytes_sent >= 1048576 && paths[0].bytes_received >= 1048576);
+        return;
+    }
     if (!std::getenv("IROH_TEST_UPGRADE")) return;
     bool lost = std::getenv("IROH_TEST_LOSS");
     bool blocked = std::getenv("IROH_TEST_BLOCKED");
@@ -236,7 +284,13 @@ int main(int argc, char** argv) {
         if (argc < 4) return 2;
         bool serve = argv[1] == "serve"sv;
         std::string_view alpn = std::getenv("IROH_TEST_BINARY") ? "iroh\0example\xff"sv : std::string_view(argv[2]);
-        iroh::Endpoint ep({argv[3], 0});
+        auto fd = std::getenv("IROH_TEST_CUSTOM_FD");
+        auto ep = fd ? iroh::Endpoint::custom_only() : iroh::Endpoint({argv[3], 0});
+        std::unique_ptr<CustomPair> adapter;
+        if (fd) {
+            adapter = std::make_unique<CustomPair>(ep, std::stoi(fd), serve);
+            check(ep.bound_sockets().empty());
+        }
         if (serve && std::getenv("IROH_TEST_DUAL")) {
             auto bound = ep.bind_addr({"::1", 0});
             check(ep.bound_sockets().size() == 2 && ep.bound_sockets().back() == bound);
@@ -268,7 +322,7 @@ int main(int argc, char** argv) {
             std::optional(iroh::EndpointId::parse(argv[4])) : std::nullopt);
         auto advertised = ep.addr();
         if (upgrade && !std::getenv("IROH_TEST_DIRECT_FIRST")) advertised.addresses.clear();
-        std::cout << ep.id().hex() << ' ' << ep.local_addr().port << ' ' << advertised.ticket() << std::endl;
+        std::cout << ep.id().hex() << ' ' << (fd ? 0 : ep.local_addr().port) << ' ' << advertised.ticket() << std::endl;
         if (std::getenv("IROH_TEST_SESSIONS")) {
             sessions(ep, serve ? nullptr : argv[4], alpn);
             return 0;

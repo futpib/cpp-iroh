@@ -32,24 +32,37 @@ def stale_address(ticket, port):
     return "endpoint" + base64.b32encode(raw).decode().lower().rstrip("=")
 
 
-def exchange(server, client, ip, stale=None):
+def exchange(server, client, ip, stale=None, adapters=None):
+    def options(index):
+        if adapters is None:
+            return {}
+        fd = adapters[index].fileno()
+        return dict(pass_fds=(fd,), env=dict(os.environ, IROH_TEST_CUSTOM_FD=str(fd)))
+
     start = time.monotonic()
     cmd = peer(server, "serve", ip)
-    with sp.Popen(cmd, stdout=sp.PIPE, text=True) as listener:
+    with sp.Popen(cmd, stdout=sp.PIPE, text=True, **options(0)) as listener:
         try:
             identity, _, ticket = listener.stdout.readline().split()
             if stale:
                 ticket = stale_address(ticket, stale.getsockname()[1])
             result = sp.run(peer(client, "dial", ip, ticket), check=True,
-                            stdout=sp.PIPE, text=True, timeout=20)
+                            stdout=sp.PIPE, text=True, timeout=20, **options(1))
             out, _ = listener.communicate(timeout=10)
             assert listener.returncode == 0
             local, remote = result.stdout.splitlines()
             assert remote == "peer " + identity and out.strip() == "peer " + local.split()[0]
-            print(f"{client} -> {server} ({ip}) OK {time.monotonic() - start:.2f}s", flush=True)
+            path = "custom Unix datagram" if adapters else ip
+            print(f"{client} -> {server} ({path}) OK {time.monotonic() - start:.2f}s", flush=True)
         finally:
             if listener.poll() is None:
                 listener.kill()
+
+
+def custom(server, client):
+    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    with a, b:
+        exchange(server, client, "127.0.0.1", adapters=(a, b))
 
 
 def migration(server):
@@ -209,6 +222,8 @@ if __name__ == "__main__":
         exchange(CPP, RUST, "127.0.0.1")
         print("Classical X25519 fallback OK", flush=True)
     print("Testing X25519MLKEM768", flush=True)
+    custom(CPP, RUST)
+    custom(RUST, CPP)
     for ip in ["127.0.0.1", "::1"]:
         exchange(RUST, CPP, ip)
         exchange(CPP, RUST, ip)

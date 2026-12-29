@@ -2,6 +2,8 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_tickets::endpoint::EndpointTicket;
 use std::{env, net::SocketAddr, time::Duration};
 
+mod custom;
+
 async fn relay(cert_path: &str) {
     use iroh_relay::server::{
         CertConfig, QuicConfig, RelayConfig, RelayUrls, Server, ServerConfig, TlsConfig,
@@ -81,7 +83,14 @@ fn discovery(mode: &str, path: &str) {
     let addr = EndpointAddr::new(key.public())
         .with_ip_addr("127.0.0.1:33333".parse().unwrap())
         .with_ip_addr("[::1]:8443".parse().unwrap())
-        .with_relay_url("https://example.org/".parse().unwrap());
+        .with_relay_url("https://example.org/".parse().unwrap())
+        .with_addrs([
+            iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(
+                u64::MAX,
+                &[0, 255, 128],
+            )),
+            iroh::TransportAddr::Custom(iroh_base::CustomAddr::from_parts(31, &[61; 33])),
+        ]);
     if mode == "publish" {
         let packet = EndpointInfo::from(addr.clone())
             .to_pkarr_signed_packet(&key, 60)
@@ -101,6 +110,16 @@ fn discovery(mode: &str, path: &str) {
 }
 
 async fn check_path(c: &iroh::endpoint::Connection, relayed: bool) {
+    if env::var_os("IROH_TEST_CUSTOM_FD").is_some() {
+        let paths = c.paths();
+        assert_eq!(paths.iter().count(), 1);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p.remote_addr().is_custom() && p.is_selected())
+        );
+        return;
+    }
     if env::var_os("IROH_TEST_UPGRADE").is_some() && env::var_os("IROH_TEST_BLOCKED").is_none() {
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
@@ -279,18 +298,26 @@ async fn main() {
             .bind_addr("[::1]:0".parse::<SocketAddr>().unwrap())
             .unwrap();
     }
-    let ep = builder
-        .bind_addr(addr)
-        .unwrap()
-        .alpns(vec![alpn.to_vec()])
-        .bind()
-        .await
-        .unwrap();
-    let bound = ep
-        .bound_sockets()
-        .into_iter()
-        .find(|a| a.ip() == addr.ip())
-        .unwrap();
+    let custom = env::var("IROH_TEST_CUSTOM_FD")
+        .ok()
+        .map(|s| std::sync::Arc::new(custom::Pair::new(s.parse().unwrap(), args[1] == "serve")));
+    builder = if let Some(pair) = &custom {
+        builder
+            .clear_ip_transports()
+            .add_custom_transport(pair.clone())
+    } else {
+        builder.bind_addr(addr).unwrap()
+    };
+    let ep = builder.alpns(vec![alpn.to_vec()]).bind().await.unwrap();
+    let bound = if custom.is_some() {
+        assert!(ep.bound_sockets().is_empty());
+        addr
+    } else {
+        ep.bound_sockets()
+            .into_iter()
+            .find(|a| a.ip() == addr.ip())
+            .unwrap()
+    };
     let mut address = EndpointAddr::new(ep.id());
     if env::var_os("IROH_TEST_DUAL").is_some() {
         let v6 = ep
@@ -300,7 +327,9 @@ async fn main() {
             .unwrap();
         address = address.with_ip_addr(v6);
     }
-    let ticket = EndpointTicket::new(if let Some(url) = url {
+    let ticket = EndpointTicket::new(if let Some(pair) = custom {
+        address.with_addrs([iroh::TransportAddr::Custom(pair.local.clone())])
+    } else if let Some(url) = url {
         tokio::time::timeout(Duration::from_secs(8), ep.online())
             .await
             .unwrap();

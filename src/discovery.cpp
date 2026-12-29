@@ -75,6 +75,11 @@ struct Reader {
 };
 
 void add_address(EndpointAddr& addr, std::string_view text) {
+    if (text.contains('_')) {
+        try { addr.custom.push_back(CustomAddr::parse(text)); }
+        catch (const Error&) {}
+        return;
+    }
     auto colon = text.rfind(':');
     if (colon == std::string_view::npos || text.contains('\0')) return;
     auto host = text.substr(0, colon);
@@ -137,7 +142,7 @@ EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& s
 
 std::string encode_dns(const EndpointAddr& addr, uint32_t ttl) {
     std::string packet = be(0, 2) + be(0x8000, 2) + be(0, 2) +
-                         be(addr.relays.size() + addr.addresses.size(), 2) + be(0, 4);
+                         be(addr.relays.size() + addr.addresses.size() + addr.custom.size(), 2) + be(0, 4);
     auto record = [&](const std::string& value) {
         if (value.size() > 255) throw Error("Iroh TXT value too long");
         if (packet.size() == 12) {
@@ -158,6 +163,7 @@ std::string encode_dns(const EndpointAddr& addr, uint32_t ttl) {
         auto ip = a.ip.contains(':') ? "[" + a.ip + "]" : a.ip;
         record("addr=" + ip + ":" + std::to_string(a.port));
     }
+    for (const auto& a : addr.custom) record("addr=" + a.text());
     return packet;
 }
 
@@ -317,10 +323,13 @@ Publisher::~Publisher() = default;
 
 void Publisher::update(EndpointAddr addr) {
     auto& p = *impl_;
-    if (p.config.publish == PublishMode::relay_only) addr.addresses.clear();
+    if (p.config.publish == PublishMode::relay_only) {
+        addr.addresses.clear();
+        addr.custom.clear();
+    }
     std::lock_guard guard(p.mutex);
-    if (!p.latest && addr.addresses.empty() && addr.relays.empty()) return;
-    if (p.latest && p.latest->addresses == addr.addresses && p.latest->relays == addr.relays) return;
+    if (!p.latest && addr.addresses.empty() && addr.relays.empty() && addr.custom.empty()) return;
+    if (p.latest && *p.latest == addr) return;
     p.latest = std::move(addr);
     p.dirty = true;
     p.changed.notify_one();
