@@ -99,7 +99,23 @@ void add_address(EndpointAddr& addr, std::string_view text) {
         addr.addresses.push_back({ip, uint16_t(n)});
 }
 
-EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& suffix = {}) {
+bool valid_user_data(std::string_view text) {
+    if (text.size() > 245) return false;
+    for (size_t pos = 0; pos < text.size();) {
+        uint8_t first = text[pos++];
+        if (first < 0x80) continue;
+        if (first < 0xc2 || first > 0xf4) return false;
+        size_t count = first < 0xe0 ? 1 : first < 0xf0 ? 2 : 3;
+        if (count > text.size() - pos) return false;
+        uint8_t next = text[pos];
+        if ((first == 0xe0 && next < 0xa0) || (first == 0xed && next >= 0xa0) ||
+            (first == 0xf0 && next < 0x90) || (first == 0xf4 && next >= 0x90)) return false;
+        while (count--) if ((text[pos++] & 0xc0) != 0x80) return false;
+    }
+    return true;
+}
+
+EndpointInfo parse_dns(EndpointId id, std::string_view dns, const std::string& suffix = {}) {
     Reader r{dns};
     r.take(4);
     auto questions = r.number(2);
@@ -109,7 +125,8 @@ EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& s
         r.name();
         r.take(4);
     }
-    EndpointAddr addr{id, {}, {}};
+    EndpointInfo info{{id, {}, {}}};
+    auto& addr = info.address;
     auto expected = "_iroh." + id.z32() + suffix;
     for (size_t i = 0; i < answers; ++i) {
         auto name = r.name();
@@ -126,6 +143,10 @@ EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& s
         }
         if (line.starts_with("relay=https://") && !line.contains('\0')) {
             addr.relays.push_back(line.substr(6));
+        } else if (line.starts_with("user-data=") && !info.user_data) {
+            // iroh-dns 1.7 reads only the field between the first and second '='.
+            auto value = line.substr(10, line.find('=', 10) - 10);
+            if (valid_user_data(value)) info.user_data = std::move(value);
         } else if (line.starts_with("addr=")) {
             std::string_view list(line);
             list.remove_prefix(5);
@@ -137,12 +158,12 @@ EndpointAddr parse_dns(EndpointId id, std::string_view dns, const std::string& s
             }
         }
     }
-    return addr;
+    return info;
 }
 
-std::string encode_dns(const EndpointAddr& addr, uint32_t ttl) {
-    std::string packet = be(0, 2) + be(0x8000, 2) + be(0, 2) +
-                         be(addr.relays.size() + addr.addresses.size() + addr.custom.size(), 2) + be(0, 4);
+std::string encode_dns(const EndpointAddr& addr, const std::optional<std::string>& data, uint32_t ttl) {
+    auto records = addr.relays.size() + addr.addresses.size() + addr.custom.size() + data.has_value();
+    std::string packet = be(0, 2) + be(0x8000, 2) + be(0, 2) + be(records, 2) + be(0, 4);
     auto record = [&](const std::string& value) {
         if (value.size() > 255) throw Error("Iroh TXT value too long");
         if (packet.size() == 12) {
@@ -164,12 +185,17 @@ std::string encode_dns(const EndpointAddr& addr, uint32_t ttl) {
         record("addr=" + ip + ":" + std::to_string(a.port));
     }
     for (const auto& a : addr.custom) record("addr=" + a.text());
+    if (data) record("user-data=" + *data);
     return packet;
 }
 
 } // namespace
 
 EndpointAddr DnsLookup::resolve(EndpointId id) const {
+    return resolve_info(id).address;
+}
+
+EndpointInfo DnsLookup::resolve_info(EndpointId id) const {
     using namespace std::chrono;
     if (!timeout_ms || !server.port) throw Error("invalid DNS service");
     std::string domain = origin;
@@ -228,6 +254,10 @@ EndpointAddr DnsLookup::resolve(EndpointId id) const {
 }
 
 EndpointAddr Pkarr::resolve(EndpointId id) const {
+    return resolve_info(id).address;
+}
+
+EndpointInfo Pkarr::resolve_info(EndpointId id) const {
     auto payload = detail::request_pkarr(*this, id, {});
     Reader r{payload};
     auto signature = r.take(64);
@@ -240,10 +270,16 @@ EndpointAddr Pkarr::resolve(EndpointId id) const {
     return parse_dns(id, dns);
 }
 
-void detail::publish(const Pkarr& service, const Identity& identity, const EndpointAddr& addr, uint32_t ttl) {
+void detail::validate_user_data(std::string_view value) {
+    if (!valid_user_data(value)) throw Error("user data must be valid UTF-8 of up to 245 bytes");
+}
+
+void detail::publish(const Pkarr& service, const Identity& identity, const EndpointInfo& info, uint32_t ttl) {
+    auto& addr = info.address;
     if (!(addr.id == identity.id)) throw Error("cannot publish a different endpoint ID");
+    if (info.user_data) validate_user_data(*info.user_data);
     // Reuse ticket validation and canonical address ordering.
-    auto dns = encode_dns(EndpointAddr::parse(addr.ticket()), ttl);
+    auto dns = encode_dns(EndpointAddr::parse(addr.ticket()), info.user_data, ttl);
     timespec t{};
     clock_gettime(CLOCK_REALTIME, &t);
     auto seq = uint64_t(t.tv_sec) * 1000000 + t.tv_nsec / 1000;
@@ -265,7 +301,7 @@ struct Publisher::Impl {
     DiscoveryConfig config;
     std::mutex mutex;
     std::condition_variable changed;
-    std::optional<EndpointAddr> latest;
+    std::optional<EndpointInfo> latest;
     PublishStatus status;
     bool dirty = false, stopping = false;
     std::thread worker;
@@ -321,16 +357,20 @@ Publisher::Publisher(const Identity& identity, DiscoveryConfig config)
     : impl_(std::make_unique<Impl>(identity, std::move(config))) {}
 Publisher::~Publisher() = default;
 
-void Publisher::update(EndpointAddr addr) {
+void Publisher::update(EndpointInfo info) {
     auto& p = *impl_;
+    auto& addr = info.address;
     if (p.config.publish == PublishMode::relay_only) {
         addr.addresses.clear();
         addr.custom.clear();
+    } else if (p.config.publish == PublishMode::ip_only) {
+        addr.relays.clear();
+        addr.custom.clear();
     }
     std::lock_guard guard(p.mutex);
-    if (!p.latest && addr.addresses.empty() && addr.relays.empty() && addr.custom.empty()) return;
-    if (p.latest && *p.latest == addr) return;
-    p.latest = std::move(addr);
+    if (!p.latest && addr.addresses.empty() && addr.relays.empty() && addr.custom.empty() && !info.user_data) return;
+    if (p.latest && *p.latest == info) return;
+    p.latest = std::move(info);
     p.dirty = true;
     p.changed.notify_one();
 }

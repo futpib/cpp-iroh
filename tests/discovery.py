@@ -52,7 +52,7 @@ def dns(zid):
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as resolver:
         resolver.bind(("127.0.0.1", 0))
         resolver.settimeout(4)
-        for mode in ["good", "truncated"]:
+        for mode in ["good", "info", "truncated"]:
             with sp.Popen(["build/discovery", "dns", str(resolver.getsockname()[1]), mode],
                           stdout=sp.PIPE) as proc:
                 port = int(proc.stdout.readline())
@@ -61,9 +61,12 @@ def dns(zid):
                 assert msg[12:].startswith(question)
                 value = f"127.0.0.1:{port}".encode()
                 record = b"\x05addr=" + bytes([len(value)]) + value
-                flags = 0x8180 if mode == "good" else 0x8380
-                answer = struct.pack("!HHHHH", flags, 1, 1, 0, 0) + question
-                answer += struct.pack("!HHHIH", 0xc00c, 16, 1, 30, len(record)) + record
+                metadata = "user-data=hello 👋".encode()
+                records = [record, bytes([len(metadata)]) + metadata]
+                flags = 0x8380 if mode == "truncated" else 0x8180
+                answer = struct.pack("!HHHHH", flags, 1, len(records), 0, 0) + question
+                for item in records:
+                    answer += struct.pack("!HHHIH", 0xc00c, 16, 1, 30, len(item)) + item
                 resolver.sendto(bytes([msg[0] ^ 1, msg[1]]) + answer, peer)
                 resolver.sendto(msg[:2] + answer, peer)
                 assert proc.wait(timeout=6) == 0

@@ -3,13 +3,14 @@
 
 namespace iroh::detail {
 std::string request_pkarr(const Pkarr& service, const EndpointId& id, std::string_view body);
-void publish(const Pkarr& service, const Identity& identity, const EndpointAddr& addr, uint32_t ttl);
+void validate_user_data(std::string_view value);
+void publish(const Pkarr& service, const Identity& identity, const EndpointInfo& info, uint32_t ttl);
 
 class Publisher {
 public:
     Publisher(const Identity& identity, DiscoveryConfig config);
     ~Publisher();
-    void update(EndpointAddr addr);
+    void update(EndpointInfo info);
     PublishStatus status() const;
 
 private:

@@ -2,7 +2,7 @@
 #include <iostream>
 #include <thread>
 
-static void dns(uint16_t port, bool truncated) {
+static void dns(uint16_t port, std::string_view mode) {
     iroh::Endpoint server({"127.0.0.1", 0}, iroh::Seed{});
     iroh::Endpoint client({"127.0.0.1", 0});
     iroh::DiscoveryConfig config;
@@ -11,7 +11,12 @@ static void dns(uint16_t port, bool truncated) {
     client.set_discovery(config);
     server.listen({"dns"});
     std::cout << server.local_addr().port << std::endl;
-    if (truncated) {
+    if (mode == "info") {
+        auto info = client.resolve_info(server.id());
+        if (info.address != server.addr() || info.user_data != "hello 👋") throw iroh::Error("bad DNS metadata");
+        return;
+    }
+    if (mode == "truncated") {
         try { client.resolve(server.id()); }
         catch (const iroh::Error& e) {
             if (std::string_view(e.what()).contains("truncated")) return;
@@ -35,7 +40,15 @@ static void automatic(iroh::Pkarr directory) {
     std::this_thread::sleep_for(std::chrono::milliseconds(90));
     if (server.publish_status().published || server.publish_status().failures)
         throw iroh::Error("published an IP in relay-only mode");
-    server.set_discovery({directory, iroh::PublishMode::all, 400});
+    for (std::string invalid : {std::string(246, 'x'), std::string("\xed\xa0\x80"),
+                                std::string("\xc0\x80"), std::string("\xf0\x9f")}) {
+        try { server.set_user_data_for_address_lookup(invalid); }
+        catch (const iroh::Error&) { continue; }
+        throw iroh::Error("invalid metadata accepted");
+    }
+    std::string data(245, 'x');
+    server.set_user_data_for_address_lookup(data);
+    server.set_discovery({directory, iroh::PublishMode::ip_only, 400});
     auto wait = [&](uint64_t count) {
         for (int i = 0; i < 300; ++i) {
             auto status = server.publish_status();
@@ -46,15 +59,25 @@ static void automatic(iroh::Pkarr directory) {
     };
     wait(2);
     if (server.publish_status().failures != 1) throw iroh::Error("expected one failed update");
+    if (client.resolve_info(server.id()).user_data != data) throw iroh::Error("missing metadata");
     auto c = client.connect(server.id(), "auto");
     auto peer = server.accept();
     if (peer.remote_id() != client.id() || c.remote_id() != server.id()) throw iroh::Error("wrong peer");
     auto first = server.publish_status().published;
+    server.set_user_data_for_address_lookup(std::nullopt);
+    wait(first + 1);
+    if (client.resolve_info(server.id()).user_data) throw iroh::Error("metadata not cleared");
+    first = server.publish_status().published;
     server.bind_addr({"::1", 0});
     wait(first + 1);
     auto updated = client.resolve(server.id());
     if (updated.ticket() != server.addr().ticket() || updated.addresses.size() != 2)
         throw iroh::Error("missing updated address");
+    first = server.publish_status().published;
+    server.set_user_data_for_address_lookup("auto updated");
+    wait(first + 1);
+    auto info = client.resolve_info_async(server.id()).get();
+    if (info.address != updated || info.user_data != "auto updated") throw iroh::Error("stale metadata");
     server.clear_discovery();
     server.bind_addr({"127.0.0.1", 0});
     client.clear_discovery();
@@ -71,7 +94,7 @@ int main(int argc, char** argv) {
     if (argc != 4) return 2;
     try {
         if (std::string_view(argv[1]) == "dns") {
-            dns(uint16_t(std::stoi(argv[2])), std::string_view(argv[3]) == "truncated");
+            dns(uint16_t(std::stoi(argv[2])), argv[3]);
             return 0;
         }
         iroh::Pkarr directory{argv[1], argv[2], 3000};
@@ -80,10 +103,10 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto expected = iroh::EndpointAddr::parse(argv[3]);
-        auto found = directory.resolve(expected.id);
-        if (found.ticket() != expected.ticket()) return 3;
+        auto found = directory.resolve_info(expected.id);
+        if (found.address.ticket() != expected.ticket() || found.user_data != "hello café") return 3;
         iroh::Endpoint ep({"127.0.0.1", 0}, iroh::Seed{});
-        ep.publish(directory, found);
+        ep.publish_info(directory, found);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

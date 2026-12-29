@@ -167,6 +167,8 @@ For DNS TXT lookup set `config.dns = iroh::DnsLookup{{"127.0.0.1", 53}, "dns.iro
 
 For one signed update, call `ep.publish(directory, ep.addr())`. This sends every address in the argument with a default DNS TTL of 60 seconds. Use a stable seed for a persistent ID.
 
+Use `ep.set_user_data_for_address_lookup("room 1")` to add public application metadata to automatic updates. Pass `std::nullopt` to clear it. For a single update use `ep.publish_info(directory, {ep.addr(), "room 1"})`. Read it with `ep.resolve_info(id).user_data` or `ep.resolve_info_async(id).get().user_data`. Metadata is UTF-8, limited to 245 bytes, and stays out of tickets. Avoid `=` in its value because Iroh 1.7 reads only the text before that character. All publication modes except `disabled` send configured metadata, even with no eligible addresses. Use `PublishMode::ip_only` to omit relays and custom addresses.
+
 ## Relays
 
 Call `ep.use_relay("https://relay.example.org/")` on both endpoints before dialing or accepting. The relay must support `iroh-relay-v3`. This opens a TLS-verified WebSocket, signs the URL-bound challenge and advertises a relay-only ticket. The endpoints still authenticate each other over QUIC. Pass a PEM bundle or DER certificate file as the second argument to use private roots. The default CA file is `/etc/ssl/certs/ca-certificates.crt`.

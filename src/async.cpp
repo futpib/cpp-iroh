@@ -58,6 +58,10 @@ std::future<EndpointAddr> Endpoint::resolve_async(EndpointId remote) const {
     return std::async(std::launch::async, &Endpoint::resolve, *this, remote);
 }
 
+std::future<EndpointInfo> Endpoint::resolve_info_async(EndpointId remote) const {
+    return std::async(std::launch::async, &Endpoint::resolve_info, *this, remote);
+}
+
 std::future<Connection> Endpoint::accept_async() {
     return std::async(std::launch::async, [ep = *this]() mutable { return ep.accept(); });
 }

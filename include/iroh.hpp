@@ -89,6 +89,12 @@ struct EndpointAddr {
     static EndpointAddr parse(std::string_view ticket);
 };
 
+struct EndpointInfo {
+    EndpointAddr address;
+    std::optional<std::string> user_data{};
+    bool operator==(const EndpointInfo&) const = default;
+};
+
 namespace detail {
 struct Socket;
 struct Session;
@@ -325,15 +331,17 @@ struct Pkarr {
     std::string ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
     uint32_t timeout_ms = 10000;
     EndpointAddr resolve(EndpointId id) const;
+    EndpointInfo resolve_info(EndpointId id) const;
 };
 
-enum class PublishMode { disabled, relay_only, all };
+enum class PublishMode { disabled, relay_only, all, ip_only };
 
 struct DnsLookup {
     Address server;
     std::string origin = "dns.iroh.link";
     uint32_t timeout_ms = 3000;
     EndpointAddr resolve(EndpointId id) const;
+    EndpointInfo resolve_info(EndpointId id) const;
 };
 
 struct DiscoveryConfig {
@@ -382,10 +390,13 @@ public:
     void set_external_addresses(const std::vector<Address>& addresses);
     void use_direct();
     void publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl = 60) const;
+    void publish_info(const Pkarr& service, const EndpointInfo& advertised, uint32_t ttl = 60) const;
+    void set_user_data_for_address_lookup(std::optional<std::string> user_data);
     void set_discovery(DiscoveryConfig config);
     void clear_discovery();
     PublishStatus publish_status() const;
     EndpointAddr resolve(EndpointId remote) const;
+    EndpointInfo resolve_info(EndpointId remote) const;
     Connection connect(EndpointId remote, std::string_view alpn);
     void listen(const std::vector<std::string>& alpns, std::optional<EndpointId> peer = std::nullopt);
     void add_hooks(EndpointHooks hooks);
@@ -404,6 +415,7 @@ public:
                                               std::string_view replay_safe_request);
     Connection accept(std::string_view alpn, std::optional<EndpointId> peer = std::nullopt);
     std::future<EndpointAddr> resolve_async(EndpointId remote) const;
+    std::future<EndpointInfo> resolve_info_async(EndpointId remote) const;
     std::future<Connection> accept_async();
     std::future<Connection> connect_async(EndpointAddr remote, std::string alpn);
     std::future<Connection> connect_async(EndpointId remote, std::string alpn);

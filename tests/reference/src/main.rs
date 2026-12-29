@@ -94,6 +94,7 @@ fn discovery(mode: &str, path: &str) {
         ]);
     if mode == "publish" {
         let packet = EndpointInfo::from(addr.clone())
+            .with_user_data(Some("hello café=42".parse().unwrap()))
             .to_pkarr_signed_packet(&key, 60)
             .unwrap();
         std::fs::write(path, packet.to_relay_payload()).unwrap();
@@ -102,10 +103,14 @@ fn discovery(mode: &str, path: &str) {
         let packet =
             SignedPacket::from_relay_payload(&key.public(), &std::fs::read(path).unwrap()).unwrap();
         let found = EndpointInfo::from_pkarr_signed_packet(&packet).unwrap();
-        let expected = match env::args().nth(3) {
-            Some(s) => s.parse::<EndpointTicket>().unwrap().endpoint_addr().clone(),
-            None => addr,
+        let (expected, metadata) = match env::args().nth(3) {
+            Some(s) => (
+                s.parse::<EndpointTicket>().unwrap().endpoint_addr().clone(),
+                "auto updated",
+            ),
+            None => (addr, "hello café"),
         };
+        assert_eq!(found.user_data().unwrap().to_string(), metadata);
         assert_eq!(found.into_endpoint_addr(), expected);
     }
 }

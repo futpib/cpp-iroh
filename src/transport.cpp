@@ -298,6 +298,7 @@ struct Socket {
     std::optional<EndpointId> pin;
     Hooks hooks;
     std::optional<DiscoveryConfig> directory;
+    std::optional<std::string> user_data;
     std::unique_ptr<Publisher> publisher;
     EndpointMetrics metrics;
     uint64_t next_serial = 1;
@@ -847,7 +848,7 @@ struct Socket {
         lock.lock();
         if (directory && directory->publish != PublishMode::disabled) {
             publisher = std::make_unique<Publisher>(identity, *directory);
-            publisher->update(address());
+            publisher->update({address(), user_data});
         }
     }
 
@@ -1076,7 +1077,7 @@ struct Socket {
                             }
                         }
                     }
-                    if (publisher) publisher->update(address());
+                    if (publisher) publisher->update({address(), user_data});
                     auto routes = advertised();
                     for (auto& [c, s] : sessions) {
                         if (!s->ready || s->closed) continue;
@@ -1360,11 +1361,23 @@ void Endpoint::set_external_addresses(const std::vector<Address>& addresses) {
 }
 
 void Endpoint::publish(const Pkarr& service, const EndpointAddr& advertised, uint32_t ttl) const {
+    publish_info(service, {advertised}, ttl);
+}
+
+void Endpoint::publish_info(const Pkarr& service, const EndpointInfo& advertised, uint32_t ttl) const {
     {
         std::lock_guard guard(socket_->mutex);
         socket_->ensure_open();
     }
     detail::publish(service, socket_->identity, advertised, ttl);
+}
+
+void Endpoint::set_user_data_for_address_lookup(std::optional<std::string> user_data) {
+    if (user_data) detail::validate_user_data(*user_data);
+    std::lock_guard guard(socket_->mutex);
+    socket_->ensure_open();
+    socket_->user_data = std::move(user_data);
+    socket_->wake();
 }
 
 void Endpoint::set_discovery(DiscoveryConfig config) {
@@ -1387,13 +1400,17 @@ PublishStatus Endpoint::publish_status() const {
 }
 
 EndpointAddr Endpoint::resolve(EndpointId remote) const {
+    return resolve_info(remote).address;
+}
+
+EndpointInfo Endpoint::resolve_info(EndpointId remote) const {
     detail::Lock lock(socket_->mutex);
     socket_->ensure_open();
     if (!socket_->directory) throw Error("no address lookup service configured");
     auto config = *socket_->directory;
     lock.unlock();
-    if (config.dns) return config.dns->resolve(remote);
-    return config.pkarr->resolve(remote);
+    if (config.dns) return config.dns->resolve_info(remote);
+    return config.pkarr->resolve_info(remote);
 }
 
 void Endpoint::use_direct() {
